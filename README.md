@@ -2,7 +2,7 @@
 
 **Power of Attorney compliance monitoring for AI agents.**
 
-**Version 0.91 — Public Preview**
+**Version 0.92 — Public Preview**
 
 [![License](https://img.shields.io/badge/License-MPL_2.0-brightgreen.svg)](LICENSE)
 
@@ -157,7 +157,7 @@ print(decision["decision"])  # PERMIT, DENY, or CONSTRAIN
 
 ## Documentation
 
-- [SDK Implementation Guide Version 0.91](docs/gauth-sdk-implementation-guide.md) — canonical reference for SDK teams
+- [SDK Implementation Guide Version 0.92](docs/gauth-sdk-implementation-guide.md) — canonical reference for SDK teams
 - [Contribution and Release Policy v1.0](docs/contribution-and-release-policy.md) — branch model, CI gates, release workflow
 - [Contributing](gauth-core/CONTRIBUTING.md) — how to contribute (community PRs and architecture team workflow)
 

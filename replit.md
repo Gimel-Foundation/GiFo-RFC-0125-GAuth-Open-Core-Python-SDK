@@ -195,7 +195,7 @@ When a local rule-based evaluation yields CONSTRAIN and an `AuthPEPClient` is co
 ## SDK Implementation Guide
 
 - **Location**: `docs/gauth-sdk-implementation-guide.md`
-- **Version**: 0.91 (Public Preview)
+- **Version**: 0.92 (Public Preview)
 - **Contents**: Full SDK reference covering adapter type system (A/B/C/D), 7-slot connector model, sealed registration protocol (Ed25519 manifest), tariff gating matrix (O/M+O/L+O), ToS coexistence model, PEP integration (hybrid cascade with rule-based-only fallback), Management API client, S2S authentication, 88+ conformance test vectors, Open Core Exclusions (§13), GitHub Repository Structure (§14), and deployment pattern cross-reference (§2.7)
 - **License**: MPL 2.0 (open interfaces); Gimel ToS (Type C proprietary interfaces)
 
