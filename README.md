@@ -175,7 +175,7 @@ You may run the SDK in pure Open Core mode (MPL 2.0 only, self-hosted, no Gimel 
 
 **Downgrade protection:** Your MPL 2.0 license rights are maintained as long as you are acting in line with MPL 2.0 as well as the Legal Terms of Gimel Foundation. Violation of the Gimel Foundation Additional Terms (including unauthorized implementation of the Excluded Components listed below) terminates the MPL 2.0 license.
 
-**CCPE Integration:** This SDK is published by the Gimel Foundation under MPL 2.0. The SDK may be used standalone under the MPL 2.0 terms alone. When integrated into a CCPE architecture pattern as defined by the Gimel Conformance Framework, the normative requirements of the applicable CCPE RFCs additionally apply.
+**CCPE Integration:** This SDK is published by the Gimel Foundation under MPL 2.0. When integrated into a CCPE architecture pattern as defined by the Gimel Conformance Framework, the normative requirements of the applicable CCPE RFCs additionally apply.
 
 **Three functional domains are excluded from the MPL 2.0 scope** and require separate proprietary licensing from the Gimel Foundation:
 
