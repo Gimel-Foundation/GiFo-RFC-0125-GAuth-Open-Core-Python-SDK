@@ -2,11 +2,14 @@
 
 **Power of Attorney compliance monitoring for AI agents.**
 
-**Version 0.92 — Public Preview**
+**Version 0.9.3 — Public Preview**
 
 [![License](https://img.shields.io/badge/License-MPL_2.0-brightgreen.svg)](LICENSE)
 
 GAuth Open Core implements the GAuth protocol suite (GiFo-RFCs 0110, 0111, 0116, 0117, 0118) for governing AI agent behavior through Power of Attorney credentials. It provides mandate lifecycle management, runtime policy enforcement, and compliance monitoring — all rule-based, deterministic, and auditable.
+
+This SDK is published by the Gimel Foundation under MPL 2.0. The SDK may be used standalone under the MPL 2.0 terms alone. When integrated into a CCPE architecture pattern as defined by the Gimel Conformance Framework, the normative requirements of the applicable CCPE RFCs additionally apply
+
 
 This is a monorepo containing both a **TypeScript reference implementation** (Express 5 Management API + PEP engine) and a **Python SDK**.
 
