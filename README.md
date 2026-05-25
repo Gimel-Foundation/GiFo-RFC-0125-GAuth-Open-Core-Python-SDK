@@ -8,9 +8,6 @@
 
 GAuth Open Core implements the GAuth protocol suite (GiFo-RFCs 0110, 0111, 0116, 0117, 0118) for governing AI agent behavior through Power of Attorney credentials. It provides mandate lifecycle management, runtime policy enforcement, and compliance monitoring — all rule-based, deterministic, and auditable.
 
-This SDK is published by the Gimel Foundation under MPL 2.0. The SDK may be used standalone under the MPL 2.0 terms alone. When integrated into a CCPE architecture pattern as defined by the Gimel Conformance Framework, the normative requirements of the applicable CCPE RFCs additionally apply
-
-
 This is a monorepo containing both a **TypeScript reference implementation** (Express 5 Management API + PEP engine) and a **Python SDK**.
 
 ---
@@ -177,6 +174,8 @@ This project is licensed under the [Mozilla Public License 2.0](LICENSE).
 You may run the SDK in pure Open Core mode (MPL 2.0 only, self-hosted, no Gimel services) indefinitely. If you choose to use proprietary Gimel services, the Gimel Technologies ToS applies in addition to MPL 2.0 — not as a replacement. Your SDK code and modifications remain MPL 2.0 regardless.
 
 **Downgrade protection:** Your MPL 2.0 license rights are maintained as long as you are acting in line with MPL 2.0 as well as the Legal Terms of Gimel Foundation. Violation of the Gimel Foundation Additional Terms (including unauthorized implementation of the Excluded Components listed below) terminates the MPL 2.0 license.
+
+**CCPE Integration:** This SDK is published by the Gimel Foundation under MPL 2.0. The SDK may be used standalone under the MPL 2.0 terms alone. When integrated into a CCPE architecture pattern as defined by the Gimel Conformance Framework, the normative requirements of the applicable CCPE RFCs additionally apply.
 
 **Three functional domains are excluded from the MPL 2.0 scope** and require separate proprietary licensing from the Gimel Foundation:
 
