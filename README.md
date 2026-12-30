@@ -2,7 +2,7 @@
 
 **Power of Attorney compliance monitoring for AI agents.**
 
-**Version 0.9.3 — Public Preview**
+**Version 0.9.4 — Public Preview**
 
 [![License](https://img.shields.io/badge/License-MPL_2.0-brightgreen.svg)](LICENSE)
 
