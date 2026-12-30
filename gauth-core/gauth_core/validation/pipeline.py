@@ -143,13 +143,15 @@ def validate_mandate(data: dict[str, Any]) -> ValidationResult:
     result = ValidationResult()
 
     parsed, schema_errors = validate_schema(data)
-    if schema_errors:
+    if schema_errors or parsed is None:
         result.schema_errors = schema_errors
         result.accepted = False
+        return result
 
-    scope_data = data.get("scope", {})
-    req_data = data.get("requirements", {})
-    parties_data = data.get("parties", {})
+    validated_data = parsed.model_dump()
+    scope_data = validated_data["scope"]
+    req_data = validated_data["requirements"]
+    parties_data = validated_data["parties"]
 
     ceiling_violations = validate_ceilings(scope_data, req_data)
     if ceiling_violations:

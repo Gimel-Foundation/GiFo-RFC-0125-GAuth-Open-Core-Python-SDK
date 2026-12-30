@@ -161,7 +161,17 @@ def create_data_integrity_proof(
     proof_value: str = "",
     signing_key: Any | None = None,
     challenge: str = "",
+    proof_purpose: str = "assertionMethod",
 ) -> dict[str, Any]:
+    if not verification_method:
+        raise ValueError("A verification method is required to create a proof")
+    if signing_key is None:
+        raise ValueError("A signing key is required; hash values are not digital signatures")
+    if proof_value:
+        raise ValueError("Supply a signing key instead of a precomputed proof value")
+    if proof_purpose not in {"assertionMethod", "authentication"}:
+        raise ValueError("Unsupported proof purpose")
+
     now = datetime.now(timezone.utc)
 
     proof_options: dict[str, Any] = {
@@ -169,22 +179,18 @@ def create_data_integrity_proof(
         "cryptosuite": ECDSA_CRYPTOSUITE,
         "created": now.isoformat(),
         "verificationMethod": verification_method,
-        "proofPurpose": "assertionMethod",
+        "proofPurpose": proof_purpose,
     }
     if challenge:
         proof_options["challenge"] = challenge
 
-    if not proof_value:
-        digest = _compute_signing_input(vc, proof_options)
-        if signing_key is not None:
-            from cryptography.hazmat.primitives.asymmetric import ec
-            from cryptography.hazmat.primitives.asymmetric.utils import Prehashed
-            from cryptography.hazmat.primitives import hashes
-            import base64 as b64
-            signature = signing_key.sign(digest, ec.ECDSA(Prehashed(hashes.SHA256())))
-            proof_value = b64.urlsafe_b64encode(signature).decode()
-        else:
-            proof_value = digest.hex()
+    digest = _compute_signing_input(vc, proof_options)
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import Prehashed
+    from cryptography.hazmat.primitives import hashes
+    import base64 as b64
+    signature = signing_key.sign(digest, ec.ECDSA(Prehashed(hashes.SHA256())))
+    proof_value = b64.urlsafe_b64encode(signature).decode()
 
     proof = dict(proof_options)
     proof["proofValue"] = proof_value
@@ -196,7 +202,7 @@ def verify_data_integrity_proof(
     verification_key: Any | None = None,
 ) -> dict[str, Any]:
     proof = vc.get("proof")
-    if not proof:
+    if not isinstance(proof, dict) or not proof:
         return {"verified": False, "reason": "No proof present"}
 
     if proof.get("type") != "DataIntegrityProof":
@@ -205,6 +211,10 @@ def verify_data_integrity_proof(
     suite = proof.get("cryptosuite", "")
     if suite != ECDSA_CRYPTOSUITE:
         return {"verified": False, "reason": f"Unsupported cryptosuite: {suite}"}
+    if not isinstance(proof.get("verificationMethod"), str) or not proof["verificationMethod"]:
+        return {"verified": False, "reason": "A verification method is required"}
+    if proof.get("proofPurpose") not in {"assertionMethod", "authentication"}:
+        return {"verified": False, "reason": "Unsupported or missing proof purpose"}
 
     vc_without_proof = {k: v for k, v in vc.items() if k != "proof"}
     proof_options = {k: v for k, v in proof.items() if k != "proofValue"}
@@ -223,8 +233,4 @@ def verify_data_integrity_proof(
         except Exception as exc:
             return {"verified": False, "reason": f"ECDSA signature verification failed: {exc}"}
 
-    expected_hex = digest.hex()
-    if proof_value == expected_hex:
-        return {"verified": True, "cryptosuite": suite, "mode": "hash-integrity"}
-
-    return {"verified": False, "reason": "Proof value mismatch"}
+    return {"verified": False, "reason": "A trusted verification key is required"}

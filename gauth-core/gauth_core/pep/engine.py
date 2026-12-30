@@ -6,7 +6,7 @@ import logging
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import Any, Mapping, Protocol
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +25,11 @@ from gauth_core.pep.checks import (
 )
 from gauth_core.profiles.ceilings import get_ceiling, GovernanceProfile
 from gauth_core.schema.enums import CheckSeverity, Decision, EnforcementMode
+from gauth_core.pep.policy import ActionPolicy
 from gauth_core.storage.base import MandateRepository
+from gauth_core.utils.checksums import compute_scope_checksum
+from gauth_core.vc.openid import TrustedIssuerRegistry
+from gauth_core.vc.serializer import verify_data_integrity_proof
 
 
 class AuthPEPClient(Protocol):
@@ -52,10 +56,33 @@ class PEPEngine:
         repository: MandateRepository | None = None,
         adapter_registry: AdapterRegistry | None = None,
         auth_pep_client: AuthPEPClient | None = None,
+        *,
+        trusted_issuers: TrustedIssuerRegistry | Mapping[str, Any] | None = None,
+        stateless_actions: set[str] | frozenset[str] | None = None,
+        action_policies: Mapping[str, ActionPolicy | Mapping[str, Any]] | None = None,
     ) -> None:
         self._repo = repository
         self._adapters = adapter_registry or AdapterRegistry(allow_untrusted=False)
         self._auth_pep = auth_pep_client
+        self._trusted_issuers = (
+            trusted_issuers
+            if isinstance(trusted_issuers, TrustedIssuerRegistry)
+            else TrustedIssuerRegistry()
+        )
+        if trusted_issuers and not isinstance(trusted_issuers, TrustedIssuerRegistry):
+            for issuer_id, public_key in trusted_issuers.items():
+                self._trusted_issuers.register(issuer_id, public_key)
+        self._stateless_actions = frozenset(stateless_actions or ())
+        if any(not isinstance(action, str) or not action for action in self._stateless_actions):
+            raise ValueError("Stateless action names must be non-empty strings")
+        self._action_policies = {
+            action: ActionPolicy.from_config(policy)
+            for action, policy in (action_policies or {}).items()
+        }
+        if any(not isinstance(action, str) or not action for action in self._action_policies):
+            raise ValueError("Action policy names must be non-empty strings")
+        if not self._stateless_actions.issubset(self._action_policies):
+            raise ValueError("Every stateless action must have an explicit action policy")
         self._compliance_violations: list[dict[str, Any]] = []
         self._validate_adapter_compliance()
 
@@ -79,22 +106,134 @@ class PEPEngine:
     def _select_mode(self, credential: dict[str, Any], action: dict[str, Any]) -> EnforcementMode:
         profile_name = credential.get("governance_profile", "minimal")
         try:
-            ceiling = get_ceiling(profile_name)
+            get_ceiling(profile_name)
             if profile_name == GovernanceProfile.BEHOERDE.value:
                 return EnforcementMode.STATEFUL
         except ValueError:
             pass
-
-        verb = action.get("verb", "")
-        read_verbs = {"read", "get", "list", "query", "search", "view", "inspect"}
-        is_read = any(rv in verb.lower() for rv in read_verbs)
-        has_budget_impact = action.get("parameters", {}).get("estimated_cost_cents", 0) > 0
-        approval = credential.get("approval_mode", "autonomous")
-
-        if is_read and not has_budget_impact and approval == "autonomous":
+        if action.get("verb", "") in self._stateless_actions:
             return EnforcementMode.STATELESS
-
         return EnforcementMode.STATEFUL
+
+    def _credential_trust_error(self, credential: dict[str, Any]) -> tuple[str, str] | None:
+        issuer = credential.get("issuer", "")
+        proof = credential.get("proof")
+        scope = credential.get("scope")
+        checksum = credential.get("scope_checksum", "")
+        verification_method = proof.get("verificationMethod", "") if isinstance(proof, dict) else ""
+        verification_issuer = verification_method.split("#", 1)[0] if isinstance(verification_method, str) else ""
+
+        if not issuer or not isinstance(proof, dict) or not verification_method:
+            return "CREDENTIAL_PROOF_MISSING", "Credential issuer signature is required"
+        if issuer != verification_issuer:
+            return "CREDENTIAL_ISSUER_MISMATCH", "Credential proof does not match its issuer"
+        if proof.get("proofPurpose") != "assertionMethod":
+            return "CREDENTIAL_PROOF_INVALID", "Credential proof must use the assertion purpose"
+        verification_key = self._trusted_issuers.resolve(verification_method)
+        if verification_key is None:
+            return "CREDENTIAL_ISSUER_UNTRUSTED", "Credential issuer is not trusted"
+        try:
+            proof_result = verify_data_integrity_proof(credential, verification_key)
+        except Exception:
+            return "CREDENTIAL_PROOF_INVALID", "Credential signature could not be verified"
+        if not proof_result.get("verified"):
+            return "CREDENTIAL_PROOF_INVALID", "Credential signature is invalid"
+        required_scope_fields = {
+            "governance_profile",
+            "phase",
+            "core_verbs",
+            "platform_permissions",
+            "active_modules",
+            "allowed_paths",
+            "denied_paths",
+            "allowed_sectors",
+            "allowed_regions",
+            "allowed_transactions",
+            "transaction_matrix",
+            "allowed_decisions",
+        }
+        if not isinstance(scope, dict) or not checksum:
+            return "CREDENTIAL_SCOPE_MISSING", "Credential permission scope and checksum are required"
+        if not required_scope_fields.issubset(scope):
+            return "CREDENTIAL_SCOPE_MISSING", "Credential permission scope is incomplete"
+        try:
+            calculated_checksum = compute_scope_checksum(scope)
+        except (TypeError, ValueError):
+            return "CREDENTIAL_SCOPE_INVALID", "Credential permission scope is invalid"
+        if calculated_checksum != checksum:
+            return "CREDENTIAL_CHECKSUM_MISMATCH", "Credential permissions do not match their checksum"
+
+        for field_name in (
+            "governance_profile",
+            "phase",
+            "core_verbs",
+            "platform_permissions",
+            "allowed_paths",
+            "denied_paths",
+            "allowed_sectors",
+            "allowed_regions",
+            "allowed_transactions",
+            "transaction_matrix",
+            "active_modules",
+            "allowed_decisions",
+        ):
+            if field_name not in credential or credential[field_name] != scope[field_name]:
+                return "CREDENTIAL_SCOPE_MISMATCH", "Credential permission fields do not match the signed scope"
+        return None
+
+    def _action_policy_error(self, action: dict[str, Any]) -> tuple[str, str] | None:
+        verb = action.get("verb", "")
+        policy = self._action_policies.get(verb)
+        if policy is None:
+            return "ACTION_POLICY_NOT_CONFIGURED", "No trusted action policy is configured for this action"
+        parameters = action.get("parameters", {})
+        if not isinstance(parameters, dict):
+            return "ACTION_PARAMETERS_INVALID", "Action parameters must be an object"
+        errors = policy.validate(parameters)
+        if errors:
+            code, field_name = errors[0]
+            if code == "ACTION_DETAILS_MISSING":
+                return code, f"Required action detail is missing: {field_name}"
+            if code == "ACTION_PARAMETER_NOT_ALLOWED":
+                return code, f"Action parameter is not allowed: {field_name}"
+            return code, f"Action detail is not allowed: {field_name}"
+        return None
+
+    @staticmethod
+    def _precheck_denial(
+        request_id: str,
+        credential: dict[str, Any],
+        code: str,
+        check_name: str,
+        message: str,
+        start_time: float,
+        now: datetime,
+    ) -> dict[str, Any]:
+        check = {
+            "check_id": "CHK-00",
+            "check_name": check_name,
+            "result": "fail",
+            "severity": CheckSeverity.ERROR.value,
+            "violation_code": code,
+            "message": message,
+            "details": {},
+        }
+        return {
+            "request_id": request_id,
+            "decision": Decision.DENY.value,
+            "checks": [check],
+            "enforced_constraints": [],
+            "violations": [check],
+            "audit": {
+                "request_id": request_id,
+                "credential_ref": credential.get("jti", credential.get("mandate_id", "")),
+                "enforcement_mode": "not_evaluated",
+                "processing_time_ms": round((time.monotonic() - start_time) * 1000, 2),
+                "pep_interface_version": "1.1",
+                "timestamp": now.isoformat(),
+                "checks_evaluated": 1,
+            },
+        }
 
     def _compute_effective_scope(self, credential: dict[str, Any]) -> dict[str, Any] | None:
         chain = credential.get("delegation_chain", [])
@@ -201,6 +340,30 @@ class PEPEngine:
         action = action or {}
         context = context or {}
 
+        trust_error = self._credential_trust_error(credential)
+        if trust_error:
+            return self._precheck_denial(
+                request_id,
+                credential,
+                trust_error[0],
+                "Credential Trust",
+                trust_error[1],
+                start_time,
+                now,
+            )
+
+        action_policy_error = self._action_policy_error(action)
+        if action_policy_error:
+            return self._precheck_denial(
+                request_id,
+                credential,
+                action_policy_error[0],
+                "Required Action Details",
+                action_policy_error[1],
+                start_time,
+                now,
+            )
+
         oauth_denial = self._oauth_pre_check(request_id, credential, context)
         if oauth_denial:
             return {
@@ -220,14 +383,9 @@ class PEPEngine:
                 },
             }
 
-        requested_mode = context.get("enforcement_mode")
-        if requested_mode:
-            try:
-                mode = EnforcementMode(requested_mode)
-            except ValueError:
-                mode = self._select_mode(credential, action)
-        else:
-            mode = self._select_mode(credential, action)
+        # The request context is untrusted input. Only the server-configured
+        # action allowlist can select stateless enforcement.
+        mode = self._select_mode(credential, action)
 
         live_mandate = None
         stateful_mandate_missing = False
@@ -489,6 +647,9 @@ class PEPEngine:
             "pep_interface_version": "1.1",
             "supported_checks": [cid for cid, _ in CHECKS_REGISTRY],
             "enforcement_modes": ["stateless", "stateful"],
+            "default_enforcement_mode": "stateful",
+            "stateless_actions": sorted(self._stateless_actions),
+            "action_policies_configured": sorted(self._action_policies),
             "fail_mode": "closed",
             "delegation_evaluation": "two_pass",
             "hybrid_cascade": self._auth_pep is not None,

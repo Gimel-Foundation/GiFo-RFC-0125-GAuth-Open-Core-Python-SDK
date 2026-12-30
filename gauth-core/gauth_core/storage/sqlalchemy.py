@@ -25,6 +25,7 @@ try:
         select,
         func,
     )
+    from sqlalchemy.exc import IntegrityError
     from sqlalchemy.orm import (
         DeclarativeBase,
         Session,
@@ -34,6 +35,9 @@ try:
     HAS_SQLALCHEMY = True
 except ImportError:
     HAS_SQLALCHEMY = False
+
+    class IntegrityError(Exception):
+        """Fallback type so optional SQL storage fails with its clear import error."""
 
 from gauth_core.storage.base import MandateRepository
 
@@ -88,6 +92,14 @@ if HAS_SQLALCHEMY:
         consumed_cents = Column(Integer, nullable=False)
         recorded_at = Column(String(64))
 
+    class BudgetIncreaseRow(Base):
+        __tablename__ = "gauth_budget_increases"
+
+        idempotency_key = Column(String(128), primary_key=True)
+        mandate_id = Column(String(64), index=True, nullable=False)
+        additional_cents = Column(Integer, nullable=False)
+        recorded_at = Column(String(64), nullable=False)
+
     class DelegationRow(Base):
         __tablename__ = "gauth_delegations"
 
@@ -98,12 +110,17 @@ if HAS_SQLALCHEMY:
 
 
 class SQLAlchemyMandateRepository(MandateRepository):
+    durable = True
 
     def __init__(self, database_url: str, echo: bool = False) -> None:
         _require_sqlalchemy()
         self._engine = create_engine(database_url, echo=echo)
         Base.metadata.create_all(self._engine)
         self._session_factory = sessionmaker(bind=self._engine)
+
+    @property
+    def production_ready(self) -> bool:
+        return self._engine.dialect.name == "postgresql"
 
     def _session(self) -> Session:
         return self._session_factory()
@@ -236,6 +253,91 @@ class SQLAlchemyMandateRepository(MandateRepository):
             session.commit()
             return self._mandate_to_dict(row)
 
+    def increase_budget_atomic(
+        self,
+        mandate_id: str,
+        additional_cents: int,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        try:
+            with self._session() as session:
+                with session.begin():
+                    prior = session.get(BudgetIncreaseRow, idempotency_key)
+                    if prior is not None:
+                        if (
+                            prior.mandate_id != mandate_id
+                            or prior.additional_cents != additional_cents
+                        ):
+                            return {"status": "idempotency_conflict"}
+                        current = session.get(MandateRow, mandate_id)
+                        budget = current.budget_state or {} if current else {}
+                        return {
+                            "status": "duplicate",
+                            "total_cents": budget.get("total_cents", 0),
+                            "remaining_cents": budget.get("remaining_cents", 0),
+                        }
+                    row = session.execute(
+                        select(MandateRow)
+                        .where(MandateRow.mandate_id == mandate_id)
+                        .with_for_update()
+                    ).scalar_one_or_none()
+                    if row is None:
+                        return {"status": "not_found"}
+                    prior = session.get(BudgetIncreaseRow, idempotency_key)
+                    if prior is not None:
+                        if (
+                            prior.mandate_id != mandate_id
+                            or prior.additional_cents != additional_cents
+                        ):
+                            return {"status": "idempotency_conflict"}
+                        budget = row.budget_state or {}
+                        return {
+                            "status": "duplicate",
+                            "total_cents": budget.get("total_cents", 0),
+                            "remaining_cents": budget.get("remaining_cents", 0),
+                        }
+                    if row.status not in {"ACTIVE", "SUSPENDED"}:
+                        return {"status": "inactive"}
+                    budget = dict(row.budget_state or {})
+                    previous_total = budget.get("total_cents", 0)
+                    budget["total_cents"] = previous_total + additional_cents
+                    budget["remaining_cents"] = (
+                        budget.get("remaining_cents", 0) + additional_cents
+                    )
+                    row.budget_state = budget
+                    session.add(
+                        BudgetIncreaseRow(
+                            idempotency_key=idempotency_key,
+                            mandate_id=mandate_id,
+                            additional_cents=additional_cents,
+                            recorded_at=datetime.now(timezone.utc).isoformat(),
+                        )
+                    )
+                    session.flush()
+                    return {
+                        "status": "updated",
+                        "previous_total_cents": previous_total,
+                        "total_cents": budget["total_cents"],
+                        "remaining_cents": budget["remaining_cents"],
+                    }
+        except IntegrityError:
+            with self._session() as session:
+                prior = session.get(BudgetIncreaseRow, idempotency_key)
+                if prior is None:
+                    raise
+                if (
+                    prior.mandate_id != mandate_id
+                    or prior.additional_cents != additional_cents
+                ):
+                    return {"status": "idempotency_conflict"}
+                current = session.get(MandateRow, mandate_id)
+                budget = current.budget_state or {} if current else {}
+                return {
+                    "status": "duplicate",
+                    "total_cents": budget.get("total_cents", 0),
+                    "remaining_cents": budget.get("remaining_cents", 0),
+                }
+
     def update_ttl(self, mandate_id: str, new_ttl_seconds: int, new_expires_at: str) -> dict[str, Any] | None:
         with self._session() as session:
             row = session.get(MandateRow, mandate_id)
@@ -256,6 +358,240 @@ class SQLAlchemyMandateRepository(MandateRepository):
             row.budget_state = budget
             session.commit()
             return self._mandate_to_dict(row)
+
+    def create_delegation_atomic(
+        self,
+        parent_id: str,
+        child_mandate: dict[str, Any],
+        delegation_info: dict[str, Any],
+        budget_cents: int,
+    ) -> dict[str, Any]:
+        child_id = child_mandate["mandate_id"]
+        expected_keys = (
+            "parent_mandate_id",
+            "delegate_agent_id",
+            "scope_restriction",
+            "budget_cents",
+            "ttl_seconds",
+            "delegated_by",
+        )
+
+        def existing_result(session: Session, parent_row: MandateRow | None) -> dict[str, Any] | None:
+            existing_child = session.get(MandateRow, child_id)
+            if existing_child is None:
+                return None
+            link = session.execute(
+                select(DelegationRow).where(
+                    DelegationRow.parent_mandate_id == parent_id,
+                    DelegationRow.child_mandate_id == child_id,
+                )
+            ).scalars().first()
+            existing_info = link.data if link else None
+            if not existing_info or any(
+                existing_info.get(key) != delegation_info.get(key)
+                for key in expected_keys
+            ):
+                return {"status": "idempotency_conflict"}
+            return {
+                "status": "duplicate",
+                "mandate": self._mandate_to_dict(existing_child),
+                "delegation_info": existing_info,
+                "parent_budget": (
+                    dict(parent_row.budget_state or {}) if parent_row else {}
+                ),
+            }
+
+        with self._session() as session:
+            with session.begin():
+                # Check for a completed retry before requiring the parent to
+                # remain active; a retry must return its original result.
+                result = existing_result(session, None)
+                if result is not None:
+                    parent_row = session.get(MandateRow, parent_id)
+                    result["parent_budget"] = (
+                        dict(parent_row.budget_state or {}) if parent_row else {}
+                    )
+                    return result
+
+                parent_row = session.execute(
+                    select(MandateRow)
+                    .where(MandateRow.mandate_id == parent_id)
+                    .with_for_update()
+                ).scalar_one_or_none()
+                if parent_row is None:
+                    return {"status": "not_found"}
+                result = existing_result(session, parent_row)
+                if result is not None:
+                    return result
+                if parent_row.status != "ACTIVE":
+                    return {"status": "inactive"}
+
+                parent_budget = dict(parent_row.budget_state or {})
+                remaining = parent_budget.get("remaining_cents", 0)
+                reserved = parent_budget.get("reserved_for_delegations_cents", 0)
+                available = max(0, remaining - reserved)
+                if budget_cents > available:
+                    return {
+                        "status": "insufficient_budget",
+                        "available_cents": available,
+                    }
+
+                parent_budget["reserved_for_delegations_cents"] = reserved + budget_cents
+                parent_row.budget_state = parent_budget
+                reserved_fields = {
+                    "mandate_id",
+                    "status",
+                    "parties",
+                    "scope",
+                    "requirements",
+                    "scope_checksum",
+                    "tool_permissions_hash",
+                    "platform_permissions_hash",
+                    "budget_state",
+                    "parent_mandate_id",
+                    "created_at",
+                    "activated_at",
+                    "expires_at",
+                    "ttl_seconds",
+                }
+                child_row = MandateRow(
+                    mandate_id=child_mandate["mandate_id"],
+                    status=child_mandate.get("status", "DRAFT"),
+                    parties=child_mandate.get("parties"),
+                    scope=child_mandate.get("scope"),
+                    requirements=child_mandate.get("requirements"),
+                    scope_checksum=child_mandate.get("scope_checksum"),
+                    tool_permissions_hash=child_mandate.get("tool_permissions_hash"),
+                    platform_permissions_hash=child_mandate.get(
+                        "platform_permissions_hash"
+                    ),
+                    budget_state=child_mandate.get("budget_state"),
+                    parent_mandate_id=parent_id,
+                    created_at=child_mandate.get("created_at"),
+                    activated_at=child_mandate.get("activated_at"),
+                    expires_at=child_mandate.get("expires_at"),
+                    ttl_seconds=child_mandate.get("ttl_seconds"),
+                    data={
+                        key: value
+                        for key, value in child_mandate.items()
+                        if key not in reserved_fields
+                    },
+                )
+                session.add(child_row)
+                session.add(
+                    DelegationRow(
+                        parent_mandate_id=parent_id,
+                        child_mandate_id=child_id,
+                        data={
+                            "parent_mandate_id": parent_id,
+                            "child_mandate_id": child_id,
+                            **delegation_info,
+                        },
+                    )
+                )
+                session.flush()
+                return {
+                    "status": "created",
+                    "parent_budget": dict(parent_budget),
+                }
+
+    def approve_delegation_atomic(
+        self,
+        mandate_id: str,
+        approved_by: str,
+        required_approvers: int,
+        approved_at: str,
+        expires_at: str,
+    ) -> dict[str, Any]:
+        with self._session() as session:
+            with session.begin():
+                row = session.execute(
+                    select(MandateRow)
+                    .where(MandateRow.mandate_id == mandate_id)
+                    .with_for_update()
+                ).scalar_one_or_none()
+                if row is None:
+                    return {"status": "not_found"}
+                data = dict(row.data or {})
+                approvals = list(data.get("_approvals", []))
+                if approved_by in {
+                    item.get("approved_by") for item in approvals
+                }:
+                    return {
+                        "status": "duplicate",
+                        "mandate": self._mandate_to_dict(row),
+                        "approvals": approvals,
+                    }
+                if row.status != "PENDING_APPROVAL":
+                    return {"status": "not_pending"}
+                approvals.append(
+                    {"approved_by": approved_by, "approved_at": approved_at}
+                )
+                data["_approvals"] = approvals
+                row.data = data
+                if len(approvals) >= required_approvers:
+                    row.status = "ACTIVE"
+                    row.activated_at = approved_at
+                    row.expires_at = expires_at
+                    result_status = "approved"
+                else:
+                    result_status = "pending"
+                session.flush()
+                return {
+                    "status": result_status,
+                    "mandate": self._mandate_to_dict(row),
+                    "approvals": approvals,
+                }
+
+    def reject_delegation_atomic(
+        self,
+        mandate_id: str,
+        rejected_by: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        with self._session() as session:
+            with session.begin():
+                row = session.execute(
+                    select(MandateRow)
+                    .where(MandateRow.mandate_id == mandate_id)
+                    .with_for_update()
+                ).scalar_one_or_none()
+                if row is None:
+                    return {"status": "not_found"}
+                data = dict(row.data or {})
+                if row.status == "DELETED":
+                    if (
+                        data.get("_rejected_by") == rejected_by
+                        and data.get("_rejection_reason", "") == reason
+                    ):
+                        return {"status": "duplicate"}
+                    return {"status": "not_pending"}
+                if row.status != "PENDING_APPROVAL":
+                    return {"status": "not_pending"}
+
+                parent_id = row.parent_mandate_id
+                parent = None
+                if parent_id:
+                    parent = session.execute(
+                        select(MandateRow)
+                        .where(MandateRow.mandate_id == parent_id)
+                        .with_for_update()
+                    ).scalar_one_or_none()
+                if parent is not None:
+                    parent_budget = dict(parent.budget_state or {})
+                    child_budget = (row.budget_state or {}).get("total_cents", 0)
+                    parent_budget["reserved_for_delegations_cents"] = max(
+                        0,
+                        parent_budget.get("reserved_for_delegations_cents", 0)
+                        - child_budget,
+                    )
+                    parent.budget_state = parent_budget
+                data["_rejected_by"] = rejected_by
+                data["_rejection_reason"] = reason
+                row.data = data
+                row.status = "DELETED"
+                session.flush()
+                return {"status": "rejected"}
 
     def store_audit_record(self, record: dict[str, Any]) -> None:
         with self._session() as session:
@@ -309,23 +645,102 @@ class SQLAlchemyMandateRepository(MandateRepository):
             return row is not None
 
     def record_consumption(self, mandate_id: str, enforcement_request_id: str, consumed_cents: int) -> None:
-        with self._session() as session:
-            row = ConsumptionRow(
-                enforcement_request_id=enforcement_request_id,
-                mandate_id=mandate_id,
-                consumed_cents=consumed_cents,
-                recorded_at=datetime.now(timezone.utc).isoformat(),
-            )
-            session.add(row)
+        result = self.consume_budget_atomic(
+            mandate_id,
+            enforcement_request_id,
+            consumed_cents,
+        )
+        if result["status"] not in {"consumed", "duplicate"}:
+            raise ValueError(f"Budget consumption could not be recorded: {result['status']}")
 
-            mandate_row = session.get(MandateRow, mandate_id)
-            if mandate_row:
-                budget = dict(mandate_row.budget_state or {})
-                budget["remaining_cents"] = max(0, budget.get("remaining_cents", 0) - consumed_cents)
-                budget["consumed_cents"] = budget.get("consumed_cents", 0) + consumed_cents
-                mandate_row.budget_state = budget
+    def consume_budget_atomic(
+        self,
+        mandate_id: str,
+        enforcement_request_id: str,
+        consumed_cents: int,
+    ) -> dict[str, Any]:
+        try:
+            with self._session() as session:
+                with session.begin():
+                    mandate_row = session.execute(
+                        select(MandateRow)
+                        .where(MandateRow.mandate_id == mandate_id)
+                        .with_for_update()
+                    ).scalar_one_or_none()
+                    if mandate_row is None:
+                        return {"status": "not_found"}
+                    existing = session.get(ConsumptionRow, enforcement_request_id)
+                    if existing is not None:
+                        if (
+                            existing.mandate_id != mandate_id
+                            or existing.consumed_cents != consumed_cents
+                        ):
+                            return {"status": "idempotency_conflict"}
+                        budget = mandate_row.budget_state or {}
+                        return {
+                            "status": "duplicate",
+                            "remaining_cents": budget.get("remaining_cents", 0),
+                            "budget_exceeded": mandate_row.status == "BUDGET_EXCEEDED",
+                        }
+                    if mandate_row.status != "ACTIVE":
+                        return {"status": "inactive"}
+                    budget = dict(mandate_row.budget_state or {})
+                    remaining = budget.get("remaining_cents", 0)
+                    reserved = budget.get("reserved_for_delegations_cents", 0)
+                    available = max(0, remaining - reserved)
+                    if consumed_cents > available:
+                        return {
+                            "status": "insufficient_budget",
+                            "available_cents": available,
+                        }
 
-            session.commit()
+                    new_remaining = remaining - consumed_cents
+                    budget["remaining_cents"] = new_remaining
+                    budget["consumed_cents"] = (
+                        budget.get("consumed_cents", 0) + consumed_cents
+                    )
+                    budget_exceeded = new_remaining == 0
+                    mandate_row.budget_state = budget
+                    if budget_exceeded:
+                        mandate_row.status = "BUDGET_EXCEEDED"
+                    session.add(
+                        ConsumptionRow(
+                            enforcement_request_id=enforcement_request_id,
+                            mandate_id=mandate_id,
+                            consumed_cents=consumed_cents,
+                            recorded_at=datetime.now(timezone.utc).isoformat(),
+                        )
+                    )
+                    session.flush()
+                    return {
+                        "status": "consumed",
+                        "remaining_cents": new_remaining,
+                        "budget_exceeded": budget_exceeded,
+                    }
+        except IntegrityError:
+            # A same-ID request racing against another mandate can lose the
+            # primary-key insert. Re-read after rollback to decide duplicate
+            # versus idempotency-key reuse without applying a second charge.
+            with self._session() as session:
+                existing = session.get(ConsumptionRow, enforcement_request_id)
+                if existing is None:
+                    raise
+                if (
+                    existing.mandate_id != mandate_id
+                    or existing.consumed_cents != consumed_cents
+                ):
+                    return {"status": "idempotency_conflict"}
+                mandate_row = session.get(MandateRow, mandate_id)
+                budget = mandate_row.budget_state or {} if mandate_row else {}
+                return {
+                    "status": "duplicate",
+                    "remaining_cents": budget.get("remaining_cents", 0),
+                    "budget_exceeded": (
+                        mandate_row.status == "BUDGET_EXCEEDED"
+                        if mandate_row
+                        else False
+                    ),
+                }
 
     def store_delegation(self, parent_id: str, child_id: str, delegation_info: dict[str, Any]) -> None:
         with self._session() as session:

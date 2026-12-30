@@ -8,12 +8,14 @@ Test IDs follow the Gap Specification v1.2.0 §4.2 naming:
 """
 
 import os
+import base64
 import hashlib
 import hmac as hmac_mod
 import json
 import time
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from gauth_core.adapters.base import (
     AIEnrichmentAdapter,
@@ -68,7 +70,92 @@ from gauth_core.vc.serializer import (
 from gauth_core.vc.did import create_did_key, resolve_did, resolve_did_key, resolve_did_web
 from gauth_core.vc.status_list import BitstringStatusList
 from gauth_core.vc.sd_jwt import create_sd_jwt, verify_sd_jwt_disclosures
-from gauth_core.vc.openid import OpenID4VCIssuer, OpenID4VPVerifier, OpenID4VCIStub, OpenID4VPStub
+from gauth_core.vc.openid import (
+    OpenID4VCIssuer as _OpenID4VCIssuer,
+    OpenID4VPVerifier as _OpenID4VPVerifier,
+    OpenID4VCIStub,
+    OpenID4VPStub,
+)
+
+
+def OpenID4VCIssuer(*args, **kwargs):
+    kwargs.setdefault("production_mode", False)
+    return _OpenID4VCIssuer(*args, **kwargs)
+
+
+def OpenID4VPVerifier(*args, **kwargs):
+    kwargs.setdefault("production_mode", False)
+    return _OpenID4VPVerifier(*args, **kwargs)
+
+_SD_JWT_TEST_ISSUER = "did:web:issuer.example.test"
+_SD_JWT_TEST_KEY = ec.generate_private_key(ec.SECP256R1())
+
+
+def _did_web_test_dependencies(did):
+    public_key = ec.generate_private_key(ec.SECP256R1()).public_key().public_numbers()
+    encode = lambda value: base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+    document = {
+        "@context": ["https://www.w3.org/ns/did/v1"],
+        "id": did,
+        "verificationMethod": [
+            {
+                "id": f"{did}#key-1",
+                "type": "JsonWebKey2020",
+                "controller": did,
+                "publicKeyJwk": {
+                    "kty": "EC",
+                    "crv": "P-256",
+                    "x": encode(public_key.x.to_bytes(32, "big")),
+                    "y": encode(public_key.y.to_bytes(32, "big")),
+                },
+            }
+        ],
+        "authentication": [f"{did}#key-1"],
+        "assertionMethod": [f"{did}#key-1"],
+    }
+
+    def fetcher(url, _timeout, _max_bytes):
+        return json.dumps(document).encode("utf-8")
+
+    def resolver(_host, port, type):
+        return [(2, type, 6, "", ("93.184.216.34", port))]
+
+    return fetcher, resolver
+
+
+def _sd_jwt_test_payload(credential_subject):
+    return {
+        "iss": _SD_JWT_TEST_ISSUER,
+        "exp": int(time.time()) + 3600,
+        "credentialSubject": credential_subject,
+    }
+
+
+def _create_test_sd_jwt(credential_subject, redacted_claims=None, disclosed_claims=None):
+    return create_sd_jwt(
+        _sd_jwt_test_payload(credential_subject),
+        disclosed_claims=disclosed_claims,
+        redacted_claims=redacted_claims,
+        signing_key=_SD_JWT_TEST_KEY,
+        key_id=f"{_SD_JWT_TEST_ISSUER}#key-1",
+    )
+
+
+def _verify_test_sd_jwt(compact):
+    return verify_sd_jwt_disclosures(
+        compact,
+        trusted_issuers={_SD_JWT_TEST_ISSUER: _SD_JWT_TEST_KEY.public_key()},
+    )
+
+
+class _ProtocolTestPEPEngine(PEPEngine):
+    """Isolate legacy check conformance from the new trust/policy gates."""
+
+    def _credential_trust_error(self, credential):
+        return None
+
+    def _action_policy_error(self, action):
+        return None
 
 
 def _make_license_token(body="test_body", secret="test_secret"):
@@ -231,7 +318,7 @@ class TestPEPOAuthPreCheck:
             reg = AdapterRegistry(allow_untrusted=True)
             reg.register(self._make_oauth_adapter(active=False), adapter_type="oauth_engine")
 
-            engine = PEPEngine(adapter_registry=reg)
+            engine = _ProtocolTestPEPEngine(adapter_registry=reg)
             result = engine.enforce_action(
                 credential={"mandate_id": "m1", "subject": "a1", "governance_profile": "minimal",
                              "phase": "build", "scope_checksum": "abc"},
@@ -249,7 +336,7 @@ class TestPEPOAuthPreCheck:
             reg = AdapterRegistry(allow_untrusted=True)
             reg.register(self._make_oauth_adapter(active=True), adapter_type="oauth_engine")
 
-            engine = PEPEngine(adapter_registry=reg)
+            engine = _ProtocolTestPEPEngine(adapter_registry=reg)
             result = engine.enforce_action(
                 credential={"mandate_id": "m1", "subject": "a1", "governance_profile": "minimal",
                              "phase": "build", "scope_checksum": "abc"},
@@ -266,7 +353,7 @@ class TestPEPOAuthPreCheck:
         os.environ["GAUTH_DEV_MODE"] = "true"
         try:
             reg = AdapterRegistry(allow_untrusted=True)
-            engine = PEPEngine(adapter_registry=reg)
+            engine = _ProtocolTestPEPEngine(adapter_registry=reg)
             result = engine.enforce_action(
                 credential={"mandate_id": "m1", "subject": "a1", "governance_profile": "minimal",
                              "phase": "build", "scope_checksum": "abc"},
@@ -282,7 +369,7 @@ class TestPEPOAuthPreCheck:
         try:
             reg = AdapterRegistry(allow_untrusted=True)
             reg.register(self._make_oauth_adapter(active=False), adapter_type="oauth_engine")
-            engine = PEPEngine(adapter_registry=reg)
+            engine = _ProtocolTestPEPEngine(adapter_registry=reg)
             result = engine.enforce_action(
                 credential={"mandate_id": "m1", "subject": "a1", "governance_profile": "minimal",
                              "phase": "build", "scope_checksum": "abc"},
@@ -477,6 +564,7 @@ class TestDelegationApprovalGate:
             budget_cents=1000,
             ttl_seconds=3600,
             delegated_by="admin",
+            idempotency_key="ct-mgmt-027",
         )
         assert result["status"] == MandateStatus.PENDING_APPROVAL.value
         assert result["approval_required"] is True
@@ -494,6 +582,7 @@ class TestDelegationApprovalGate:
             budget_cents=1000,
             ttl_seconds=3600,
             delegated_by="admin",
+            idempotency_key="ct-mgmt-027b",
         )
         assert result["status"] == MandateStatus.PENDING_APPROVAL.value
         assert result["required_approvers"] == 2
@@ -509,6 +598,7 @@ class TestDelegationApprovalGate:
             budget_cents=1000,
             ttl_seconds=3600,
             delegated_by="admin",
+            idempotency_key="ct-mgmt-028",
         )
         child_id = delegation["mandate_id"]
 
@@ -528,6 +618,7 @@ class TestDelegationApprovalGate:
             budget_cents=1000,
             ttl_seconds=3600,
             delegated_by="admin",
+            idempotency_key="ct-mgmt-028b",
         )
         child_id = delegation["mandate_id"]
 
@@ -539,7 +630,7 @@ class TestDelegationApprovalGate:
         assert second["fully_approved"] is True
         assert second["status"] == MandateStatus.ACTIVE.value
 
-    def test_ct_mgmt_028c_duplicate_approval_rejected(self):
+    def test_ct_mgmt_028c_duplicate_approval_is_idempotent(self):
         repo, svc = _make_repo_and_service()
         mandate_id = _create_active_mandate(svc, profile="standard", approval_mode="four-eyes")
 
@@ -550,13 +641,14 @@ class TestDelegationApprovalGate:
             budget_cents=1000,
             ttl_seconds=3600,
             delegated_by="admin",
+            idempotency_key="ct-mgmt-028c",
         )
         child_id = delegation["mandate_id"]
         svc.approve_delegation(child_id, approved_by="approver-1")
 
-        with pytest.raises(ManagementError) as exc:
-            svc.approve_delegation(child_id, approved_by="approver-1")
-        assert exc.value.code == ManagementErrorCode.DELEGATION_ALREADY_APPROVED
+        replay = svc.approve_delegation(child_id, approved_by="approver-1")
+        assert replay["idempotent_replay"] is True
+        assert replay["fully_approved"] is False
 
     def test_ct_mgmt_029_reject_delegation_deletes(self):
         repo, svc = _make_repo_and_service()
@@ -569,6 +661,7 @@ class TestDelegationApprovalGate:
             budget_cents=1000,
             ttl_seconds=3600,
             delegated_by="admin",
+            idempotency_key="ct-mgmt-029",
         )
         child_id = delegation["mandate_id"]
 
@@ -588,6 +681,7 @@ class TestDelegationApprovalGate:
             budget_cents=2000,
             ttl_seconds=3600,
             delegated_by="admin",
+            idempotency_key="ct-mgmt-029b",
         )
         child_id = delegation["mandate_id"]
 
@@ -612,6 +706,7 @@ class TestDelegationApprovalGate:
             budget_cents=1000,
             ttl_seconds=3600,
             delegated_by="admin",
+            idempotency_key="ct-mgmt-030",
         )
         child_id = delegation["mandate_id"]
         assert delegation["status"] == MandateStatus.ACTIVE.value
@@ -631,6 +726,7 @@ class TestDelegationApprovalGate:
             budget_cents=1000,
             ttl_seconds=3600,
             delegated_by="admin",
+            idempotency_key="ct-mgmt-030b",
         )
         child_id = delegation["mandate_id"]
 
@@ -819,8 +915,10 @@ class TestDIDResolution:
     """CT-CF-008–010 — DID resolution (did:web, did:key)."""
 
     def test_ct_cf_008_resolve_did_web(self):
-        doc = resolve_did_web("did:web:gauth.gimel.foundation:proj1")
-        assert doc["id"] == "did:web:gauth.gimel.foundation:proj1"
+        did = "did:web:gauth.gimel.foundation:proj1"
+        fetcher, resolver = _did_web_test_dependencies(did)
+        doc = resolve_did_web(did, fetcher=fetcher, resolver=resolver)
+        assert doc["id"] == did
         assert len(doc["verificationMethod"]) > 0
         assert doc["_resolution"]["resolved"] is True
 
@@ -830,16 +928,18 @@ class TestDIDResolution:
         assert doc["_resolution"]["resolved"] is True
 
     def test_ct_cf_009b_create_did_key(self):
-        result = create_did_key("abcdef1234567890")
+        result = create_did_key("01" * 32)
         assert result["did"].startswith("did:key:z")
         assert "did_document" in result
 
     def test_ct_cf_010_resolve_did_dispatch(self):
-        web = resolve_did("did:web:example.com")
+        did = "did:web:example.com"
+        fetcher, resolver = _did_web_test_dependencies(did)
+        web = resolve_did(did, fetcher=fetcher, resolver=resolver)
         assert web["id"] == "did:web:example.com"
 
         key = resolve_did("did:key:z123")
-        assert key["id"] == "did:key:z123"
+        assert "error" in key
 
         unsupported = resolve_did("did:ion:abc")
         assert "error" in unsupported
@@ -849,6 +949,7 @@ class TestDataIntegrityProofs:
     """CT-CF-011–012 — Data Integrity Proofs."""
 
     def test_ct_cf_011_create_proof(self):
+        from cryptography.hazmat.primitives.asymmetric import ec
         vc = poa_to_vc({
             "mandate_id": "m1",
             "parties": {"subject": "a1", "project_id": "p1"},
@@ -856,13 +957,18 @@ class TestDataIntegrityProofs:
             "requirements": {},
             "budget_state": {},
         })
-        proof = create_data_integrity_proof(vc, verification_method="did:key:z123#key-1")
+        proof = create_data_integrity_proof(
+            vc,
+            verification_method="did:key:z123#key-1",
+            signing_key=ec.generate_private_key(ec.SECP256R1()),
+        )
         assert proof["type"] == "DataIntegrityProof"
         assert proof["cryptosuite"] == "ecdsa-rdfc-2019"
         assert proof["proofPurpose"] == "assertionMethod"
         assert len(proof["proofValue"]) > 0
 
     def test_ct_cf_012_verify_proof_roundtrip(self):
+        from cryptography.hazmat.primitives.asymmetric import ec
         vc = poa_to_vc({
             "mandate_id": "m1",
             "parties": {"subject": "a1", "project_id": "p1"},
@@ -870,12 +976,18 @@ class TestDataIntegrityProofs:
             "requirements": {},
             "budget_state": {},
         })
-        proof = create_data_integrity_proof(vc)
+        signing_key = ec.generate_private_key(ec.SECP256R1())
+        proof = create_data_integrity_proof(
+            vc,
+            verification_method="did:web:issuer.example#key-1",
+            signing_key=signing_key,
+        )
         vc_with_proof = {**vc, "proof": proof}
-        result = verify_data_integrity_proof(vc_with_proof)
+        result = verify_data_integrity_proof(vc_with_proof, signing_key.public_key())
         assert result["verified"] is True
 
     def test_ct_cf_012b_verify_proof_detects_tampering(self):
+        from cryptography.hazmat.primitives.asymmetric import ec
         vc = poa_to_vc({
             "mandate_id": "m1",
             "parties": {"subject": "a1", "project_id": "p1"},
@@ -883,11 +995,38 @@ class TestDataIntegrityProofs:
             "requirements": {},
             "budget_state": {},
         })
-        proof = create_data_integrity_proof(vc)
+        signing_key = ec.generate_private_key(ec.SECP256R1())
+        proof = create_data_integrity_proof(
+            vc,
+            verification_method="did:web:issuer.example#key-1",
+            signing_key=signing_key,
+        )
         vc_tampered = {**vc, "proof": proof}
         vc_tampered["credentialSubject"]["mandate_id"] = "TAMPERED"
-        result = verify_data_integrity_proof(vc_tampered)
+        result = verify_data_integrity_proof(vc_tampered, signing_key.public_key())
         assert result["verified"] is False
+
+    def test_ct_cf_012c_verification_requires_a_trusted_key(self):
+        from cryptography.hazmat.primitives.asymmetric import ec
+        signing_key = ec.generate_private_key(ec.SECP256R1())
+        vc = {"id": "urn:test:trusted-key"}
+        proof = create_data_integrity_proof(
+            vc,
+            verification_method="did:web:issuer.example#key-1",
+            signing_key=signing_key,
+        )
+
+        result = verify_data_integrity_proof({**vc, "proof": proof})
+
+        assert result["verified"] is False
+        assert result["reason"] == "A trusted verification key is required"
+
+    def test_ct_cf_012d_creation_rejects_missing_signing_key(self):
+        with pytest.raises(ValueError, match="signing key is required"):
+            create_data_integrity_proof(
+                {"id": "urn:test:no-signature"},
+                verification_method="did:web:issuer.example#key-1",
+            )
 
     def test_ct_cf_012c_verify_no_proof_returns_false(self):
         result = verify_data_integrity_proof({"id": "test"})
@@ -899,37 +1038,33 @@ class TestSDJWT:
 
     def test_ct_cf_013_create_sd_jwt(self):
         vc_payload = {
-            "credentialSubject": {
-                "mandate_id": "m1",
-                "budget_total_cents": 5000,
-                "scope_checksum": "abc",
-            },
+            "mandate_id": "m1",
+            "budget_total_cents": 5000,
+            "scope_checksum": "abc",
         }
-        result = create_sd_jwt(vc_payload, redacted_claims=["budget_total_cents"])
+        result = _create_test_sd_jwt(vc_payload, redacted_claims=["budget_total_cents"])
         assert "compact" in result
         assert len(result["disclosures"]) >= 1
         assert "~" in result["compact"]
 
     def test_ct_cf_014_verify_sd_jwt_reveals_claims(self):
         vc_payload = {
-            "credentialSubject": {
-                "mandate_id": "m1",
-                "budget_total_cents": 5000,
-                "scope_checksum": "abc123",
-            },
+            "mandate_id": "m1",
+            "budget_total_cents": 5000,
+            "scope_checksum": "abc123",
         }
-        sd = create_sd_jwt(vc_payload, redacted_claims=["budget_total_cents", "scope_checksum"])
-        verification = verify_sd_jwt_disclosures(sd["compact"])
+        sd = _create_test_sd_jwt(
+            vc_payload,
+            redacted_claims=["budget_total_cents", "scope_checksum"],
+        )
+        verification = _verify_test_sd_jwt(sd["compact"])
         assert verification["valid"] is True
         assert verification["disclosure_count"] == 2
         assert "budget_total_cents" in verification["revealed_claims"]
         assert verification["revealed_claims"]["budget_total_cents"] == 5000
 
     def test_ct_cf_015_sd_jwt_no_redaction_no_disclosures(self):
-        vc_payload = {
-            "credentialSubject": {"mandate_id": "m1"},
-        }
-        result = create_sd_jwt(vc_payload, redacted_claims=[])
+        result = _create_test_sd_jwt({"mandate_id": "m1"}, redacted_claims=[])
         assert len(result["disclosures"]) == 0
 
 
@@ -1044,7 +1179,7 @@ class TestOpenID4VCI:
         assert "credential_endpoint" in meta
 
     def test_ct_cf_018c_full_issuance_roundtrip(self):
-        issuer = OpenID4VCIssuer()
+        issuer = OpenID4VCIssuer(require_status_list=False)
         mandate = _make_test_mandate()
         offer = issuer.create_credential_offer(mandate=mandate)
         pre_auth_code = offer["grants"]["urn:ietf:params:oauth:grant-type:pre-authorized_code"]["pre-authorized_code"]
@@ -1097,7 +1232,7 @@ class TestOpenID4VCI:
         assert result["error"] == "invalid_token"
 
     def test_ct_cf_018g_nonce_replay_rejected(self):
-        issuer = OpenID4VCIssuer()
+        issuer = OpenID4VCIssuer(require_status_list=False)
         offer = issuer.create_credential_offer(mandate=_make_test_mandate())
         code = offer["grants"]["urn:ietf:params:oauth:grant-type:pre-authorized_code"]["pre-authorized_code"]
         tok = issuer.token_endpoint(code)
@@ -1119,7 +1254,7 @@ class TestOpenID4VCI:
         private_key = ec.generate_private_key(ec.SECP256R1())
         public_key = private_key.public_key()
 
-        issuer = OpenID4VCIssuer(signing_key=private_key)
+        issuer = OpenID4VCIssuer(signing_key=private_key, require_status_list=False)
         offer = issuer.create_credential_offer(mandate=_make_test_mandate())
         code = offer["grants"]["urn:ietf:params:oauth:grant-type:pre-authorized_code"]["pre-authorized_code"]
         tok = issuer.token_endpoint(code)
@@ -1152,7 +1287,7 @@ class TestOpenID4VP:
     """CT-CF-019 — OpenID4VP presentation verification."""
 
     def _issue_vc_with_issuer(self, signing_key=None, status_list_credential="", status_list_index=0):
-        issuer = OpenID4VCIssuer(signing_key=signing_key)
+        issuer = OpenID4VCIssuer(signing_key=signing_key, require_status_list=False)
         offer = issuer.create_credential_offer(mandate=_make_test_mandate())
         code = offer["grants"]["urn:ietf:params:oauth:grant-type:pre-authorized_code"]["pre-authorized_code"]
         tok = issuer.token_endpoint(code)
@@ -1168,7 +1303,7 @@ class TestOpenID4VP:
         return vc
 
     def test_ct_cf_019_presentation_request(self):
-        verifier = OpenID4VPVerifier()
+        verifier = OpenID4VPVerifier(require_revocation_status=False)
         req = verifier.create_presentation_request()
         assert "presentation_definition" in req
         assert "nonce" in req
@@ -1183,14 +1318,15 @@ class TestOpenID4VP:
         holder_key = ec.generate_private_key(ec.SECP256R1())
         vc, issuer = self._issue_vc_with_issuer()
 
-        verifier = OpenID4VPVerifier()
+        verifier = OpenID4VPVerifier(require_revocation_status=False)
         verifier.register_trusted_issuer(issuer.issuer_did, issuer.verification_key)
+        verifier.register_trusted_presenter("did:key:holder1", holder_key.public_key())
         req = verifier.create_presentation_request()
         session_id = req["session_id"]
         nonce = req["nonce"]
 
         vp = create_verifiable_presentation(vc, challenge=nonce, holder_did="did:key:holder1", signing_key=holder_key)
-        result = verifier.submit_presentation(session_id, vp_token=vp, verification_key=holder_key.public_key())
+        result = verifier.submit_presentation(session_id, vp_token=vp)
         assert result["verified"] is True
         assert result["session_id"] == session_id
         assert "GAuthPoACredential" in result["credential_types_verified"]
@@ -1200,7 +1336,7 @@ class TestOpenID4VP:
         """Bare VC submission with trusted issuer key resolution."""
         vc, issuer = self._issue_vc_with_issuer()
 
-        verifier = OpenID4VPVerifier()
+        verifier = OpenID4VPVerifier(require_revocation_status=False)
         verifier.register_trusted_issuer(issuer.issuer_did, issuer.verification_key)
         req = verifier.create_presentation_request()
 
@@ -1208,21 +1344,22 @@ class TestOpenID4VP:
         assert result["verified"] is True
         assert "GAuthPoACredential" in result["credential_types_verified"]
 
-    def test_ct_cf_019b3_bare_vc_with_explicit_key(self):
-        """Bare VC submission with explicit verification key."""
+    def test_ct_cf_019b3_bare_vc_requires_registered_issuer(self):
+        """Bare VC submission resolves its key only from trusted issuer configuration."""
         vc, issuer = self._issue_vc_with_issuer()
 
-        verifier = OpenID4VPVerifier()
+        verifier = OpenID4VPVerifier(require_revocation_status=False)
+        verifier.register_trusted_issuer(issuer.issuer_did, issuer.verification_key)
         req = verifier.create_presentation_request()
 
-        result = verifier.submit_presentation(req["session_id"], vp_token=vc, verification_key=issuer.verification_key)
+        result = verifier.submit_presentation(req["session_id"], vp_token=vc)
         assert result["verified"] is True
         assert result["proof_mode"] == "ecdsa"
 
     def test_ct_cf_019c_session_status_tracking(self):
         vc, issuer = self._issue_vc_with_issuer()
 
-        verifier = OpenID4VPVerifier()
+        verifier = OpenID4VPVerifier(require_revocation_status=False)
         verifier.register_trusted_issuer(issuer.issuer_did, issuer.verification_key)
         req = verifier.create_presentation_request()
         session_id = req["session_id"]
@@ -1234,7 +1371,7 @@ class TestOpenID4VP:
         assert status["status"] == "verified"
 
     def test_ct_cf_019d_unknown_session_rejected(self):
-        verifier = OpenID4VPVerifier()
+        verifier = OpenID4VPVerifier(require_revocation_status=False)
         result = verifier.submit_presentation("nonexistent", vp_token={})
         assert result["verified"] is False
         assert result["error"] == "session_not_found"
@@ -1243,9 +1380,10 @@ class TestOpenID4VP:
         vc, issuer = self._issue_vc_with_issuer()
         vc["credentialSubject"]["mandate_id"] = "TAMPERED"
 
-        verifier = OpenID4VPVerifier()
+        verifier = OpenID4VPVerifier(require_revocation_status=False)
+        verifier.register_trusted_issuer(issuer.issuer_did, issuer.verification_key)
         req = verifier.create_presentation_request()
-        result = verifier.submit_presentation(req["session_id"], vp_token=vc, verification_key=issuer.verification_key)
+        result = verifier.submit_presentation(req["session_id"], vp_token=vc)
         assert result["verified"] is False
         assert result["error"] == "proof_verification_failed"
 
@@ -1257,12 +1395,12 @@ class TestOpenID4VP:
         holder_key = ec.generate_private_key(ec.SECP256R1())
         vc, issuer = self._issue_vc_with_issuer()
 
-        verifier = OpenID4VPVerifier()
+        verifier = OpenID4VPVerifier(require_revocation_status=False)
         verifier.register_trusted_issuer(issuer.issuer_did, issuer.verification_key)
         req = verifier.create_presentation_request()
 
         vp = create_verifiable_presentation(vc, challenge="wrong_nonce", holder_did="did:key:h1", signing_key=holder_key)
-        result = verifier.submit_presentation(req["session_id"], vp_token=vp, verification_key=holder_key.public_key())
+        result = verifier.submit_presentation(req["session_id"], vp_token=vp)
         assert result["verified"] is False
         assert "challenge" in result.get("proof_error", "").lower() or result["error"] == "proof_verification_failed"
 
@@ -1272,7 +1410,7 @@ class TestOpenID4VP:
 
         vc, issuer = self._issue_vc_with_issuer()
 
-        verifier = OpenID4VPVerifier()
+        verifier = OpenID4VPVerifier(require_revocation_status=False)
         req = verifier.create_presentation_request()
 
         vp = {
@@ -1292,81 +1430,112 @@ class TestOpenID4VP:
 
         vc = self._issue_vc(signing_key=sign_key)
 
-        verifier = OpenID4VPVerifier()
+        verifier = OpenID4VPVerifier(require_revocation_status=False)
+        verifier.register_trusted_issuer(vc["issuer"]["id"], wrong_key)
         req = verifier.create_presentation_request()
-        result = verifier.submit_presentation(
-            req["session_id"], vp_token=vc, verification_key=wrong_key,
-        )
+        result = verifier.submit_presentation(req["session_id"], vp_token=vc)
         assert result["verified"] is False
         assert result["error"] == "proof_verification_failed"
 
     def test_ct_cf_019h_nonce_replay_rejected(self):
         vc1, issuer1 = self._issue_vc_with_issuer()
 
-        verifier = OpenID4VPVerifier()
+        verifier = OpenID4VPVerifier(require_revocation_status=False)
+        verifier.register_trusted_issuer(issuer1.issuer_did, issuer1.verification_key)
         req = verifier.create_presentation_request()
         session_id = req["session_id"]
 
-        first = verifier.submit_presentation(session_id, vp_token=vc1, verification_key=issuer1.verification_key)
+        first = verifier.submit_presentation(session_id, vp_token=vc1)
         assert first["verified"] is True
 
         vc2, issuer2 = self._issue_vc_with_issuer()
+        verifier.register_trusted_issuer(issuer2.issuer_did, issuer2.verification_key)
         req2 = verifier.create_presentation_request()
-        verifier.submit_presentation(req2["session_id"], vp_token=vc2, verification_key=issuer2.verification_key)
-        result = verifier.submit_presentation(req2["session_id"], vp_token=vc2, verification_key=issuer2.verification_key)
+        verifier.submit_presentation(req2["session_id"], vp_token=vc2)
+        result = verifier.submit_presentation(req2["session_id"], vp_token=vc2)
         assert result["verified"] is False
 
     def test_ct_cf_019i_revoked_credential_rejected(self):
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        signing_key = ec.generate_private_key(ec.SECP256R1())
         sl = BitstringStatusList(size=1024)
         sl.set_status(7, True, reason="compromised key")
 
         vc, issuer = self._issue_vc_with_issuer(
+            signing_key=signing_key,
             status_list_credential="https://gauth.example/status/1",
             status_list_index=7,
         )
+        status_list_credential = sl.create_signed_status_list_credential(
+            "https://gauth.example/status/1",
+            issuer.issuer_did,
+            signing_key,
+            f"{issuer.issuer_did}#key-1",
+        )
 
-        verifier = OpenID4VPVerifier(status_list=sl)
+        verifier = OpenID4VPVerifier(
+            trusted_issuers={issuer.issuer_did: issuer.verification_key},
+            status_list_hosts_by_issuer={issuer.issuer_did: {"gauth.example"}},
+            status_list_fetcher=lambda _url: status_list_credential,
+            status_list_cache_ttl_seconds=0,
+        )
         req = verifier.create_presentation_request()
-        result = verifier.submit_presentation(req["session_id"], vp_token=vc, verification_key=issuer.verification_key)
+        result = verifier.submit_presentation(req["session_id"], vp_token=vc)
         assert result["verified"] is False
         assert result["error"] == "credential_revoked"
-        assert result["revocation_reason"] == "compromised key"
+        assert result["revocation_reason"] == "Credential is revoked"
 
     def test_ct_cf_019j_non_revoked_credential_accepted(self):
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        signing_key = ec.generate_private_key(ec.SECP256R1())
         sl = BitstringStatusList(size=1024)
 
         vc, issuer = self._issue_vc_with_issuer(
+            signing_key=signing_key,
             status_list_credential="https://gauth.example/status/1",
             status_list_index=7,
         )
+        status_list_credential = sl.create_signed_status_list_credential(
+            "https://gauth.example/status/1",
+            issuer.issuer_did,
+            signing_key,
+            f"{issuer.issuer_did}#key-1",
+        )
 
-        verifier = OpenID4VPVerifier(status_list=sl)
+        verifier = OpenID4VPVerifier(
+            trusted_issuers={issuer.issuer_did: issuer.verification_key},
+            status_list_hosts_by_issuer={issuer.issuer_did: {"gauth.example"}},
+            status_list_fetcher=lambda _url: status_list_credential,
+        )
         req = verifier.create_presentation_request()
-        result = verifier.submit_presentation(req["session_id"], vp_token=vc, verification_key=issuer.verification_key)
+        result = verifier.submit_presentation(req["session_id"], vp_token=vc)
         assert result["verified"] is True
 
     def test_ct_cf_019k_string_vp_token_rejected(self):
-        verifier = OpenID4VPVerifier()
+        verifier = OpenID4VPVerifier(require_revocation_status=False)
         req = verifier.create_presentation_request()
         result = verifier.submit_presentation(req["session_id"], vp_token="raw.jwt.string")
         assert result["verified"] is False
-        assert result["error"] == "vp_token_must_be_vc_object"
+        assert result["error"] == "malformed_sd_jwt"
 
 
 class TestOpenID4VCIVPIntegration:
     """CT-CF-034–038 — Full VCI→VP end-to-end integration."""
 
     def test_ct_cf_034_issue_then_present_ecdsa_default(self):
-        issuer = OpenID4VCIssuer()
+        issuer = OpenID4VCIssuer(require_status_list=False)
         offer = issuer.create_credential_offer(mandate=_make_test_mandate())
         code = offer["grants"]["urn:ietf:params:oauth:grant-type:pre-authorized_code"]["pre-authorized_code"]
         tok = issuer.token_endpoint(code)
         cred_resp = issuer.credential_endpoint(tok["access_token"], c_nonce=tok["c_nonce"])
         vc = cred_resp["credential"]
 
-        verifier = OpenID4VPVerifier()
+        verifier = OpenID4VPVerifier(require_revocation_status=False)
+        verifier.register_trusted_issuer(issuer.issuer_did, issuer.verification_key)
         req = verifier.create_presentation_request()
-        result = verifier.submit_presentation(req["session_id"], vp_token=vc, verification_key=issuer.verification_key)
+        result = verifier.submit_presentation(req["session_id"], vp_token=vc)
         assert result["verified"] is True
         assert result["proof_mode"] == "ecdsa"
 
@@ -1376,26 +1545,28 @@ class TestOpenID4VCIVPIntegration:
         private_key = ec.generate_private_key(ec.SECP256R1())
         public_key = private_key.public_key()
 
-        issuer = OpenID4VCIssuer(signing_key=private_key)
+        issuer = OpenID4VCIssuer(signing_key=private_key, require_status_list=False)
         offer = issuer.create_credential_offer(mandate=_make_test_mandate())
         code = offer["grants"]["urn:ietf:params:oauth:grant-type:pre-authorized_code"]["pre-authorized_code"]
         tok = issuer.token_endpoint(code)
         cred_resp = issuer.credential_endpoint(tok["access_token"], c_nonce=tok["c_nonce"])
         vc = cred_resp["credential"]
 
-        verifier = OpenID4VPVerifier()
+        verifier = OpenID4VPVerifier(require_revocation_status=False)
+        verifier.register_trusted_issuer(issuer.issuer_did, public_key)
         req = verifier.create_presentation_request()
-        result = verifier.submit_presentation(
-            req["session_id"], vp_token=vc, verification_key=public_key,
-        )
+        result = verifier.submit_presentation(req["session_id"], vp_token=vc)
         assert result["verified"] is True
         assert result["proof_mode"] == "ecdsa"
         assert result["cryptosuite"] == "ecdsa-rdfc-2019"
 
     def test_ct_cf_036_issue_then_present_with_revocation_check(self):
+        from cryptography.hazmat.primitives.asymmetric import ec
+
         sl = BitstringStatusList(size=1024)
 
-        issuer = OpenID4VCIssuer()
+        signing_key = ec.generate_private_key(ec.SECP256R1())
+        issuer = OpenID4VCIssuer(signing_key=signing_key)
         offer = issuer.create_credential_offer(mandate=_make_test_mandate())
         code = offer["grants"]["urn:ietf:params:oauth:grant-type:pre-authorized_code"]["pre-authorized_code"]
         tok = issuer.token_endpoint(code)
@@ -1405,15 +1576,34 @@ class TestOpenID4VCIVPIntegration:
             status_list_index=10,
         )
         vc = cred_resp["credential"]
+        status_document = [
+            sl.create_signed_status_list_credential(
+                "https://gauth.example/status/1",
+                issuer.issuer_did,
+                signing_key,
+                f"{issuer.issuer_did}#key-1",
+            )
+        ]
 
-        verifier = OpenID4VPVerifier(status_list=sl)
+        verifier = OpenID4VPVerifier(
+            trusted_issuers={issuer.issuer_did: issuer.verification_key},
+            status_list_hosts_by_issuer={issuer.issuer_did: {"gauth.example"}},
+            status_list_fetcher=lambda _url: status_document[0],
+            status_list_cache_ttl_seconds=0,
+        )
         req = verifier.create_presentation_request()
-        result = verifier.submit_presentation(req["session_id"], vp_token=vc, verification_key=issuer.verification_key)
+        result = verifier.submit_presentation(req["session_id"], vp_token=vc)
         assert result["verified"] is True
 
         sl.set_status(10, True, reason="mandate revoked")
+        status_document[0] = sl.create_signed_status_list_credential(
+            "https://gauth.example/status/1",
+            issuer.issuer_did,
+            signing_key,
+            f"{issuer.issuer_did}#key-1",
+        )
         req2 = verifier.create_presentation_request()
-        result2 = verifier.submit_presentation(req2["session_id"], vp_token=vc, verification_key=issuer.verification_key)
+        result2 = verifier.submit_presentation(req2["session_id"], vp_token=vc)
         assert result2["verified"] is False
         assert result2["error"] == "credential_revoked"
 
@@ -1428,12 +1618,12 @@ class TestOpenID4VCIVPIntegration:
         assert result["valid"] is False
 
     def test_ct_cf_038_backward_compat_aliases(self):
-        assert OpenID4VCIStub is OpenID4VCIssuer
-        assert OpenID4VPStub is OpenID4VPVerifier
+        assert OpenID4VCIStub is _OpenID4VCIssuer
+        assert OpenID4VPStub is _OpenID4VPVerifier
 
     def test_ct_cf_039_mandatory_nonce_enforcement(self):
         """CT-CF-039: credential issuance without c_nonce must be rejected."""
-        issuer = OpenID4VCIssuer()
+        issuer = OpenID4VCIssuer(require_status_list=False)
         offer = issuer.create_credential_offer(mandate=_make_test_mandate())
         code = offer["grants"]["urn:ietf:params:oauth:grant-type:pre-authorized_code"]["pre-authorized_code"]
         tok = issuer.token_endpoint(code)
@@ -1449,19 +1639,19 @@ class TestOpenID4VCIVPIntegration:
         from gauth_core.vc.openid import create_verifiable_presentation
 
         holder_key = ec.generate_private_key(ec.SECP256R1())
-        issuer = OpenID4VCIssuer()
+        issuer = OpenID4VCIssuer(require_status_list=False)
         offer = issuer.create_credential_offer(mandate=_make_test_mandate())
         code = offer["grants"]["urn:ietf:params:oauth:grant-type:pre-authorized_code"]["pre-authorized_code"]
         tok = issuer.token_endpoint(code)
         cred_resp = issuer.credential_endpoint(tok["access_token"], c_nonce=tok["c_nonce"])
         vc = cred_resp["credential"]
 
-        verifier = OpenID4VPVerifier()
+        verifier = OpenID4VPVerifier(require_revocation_status=False)
         verifier.register_trusted_issuer(issuer.issuer_did, issuer.verification_key)
         req = verifier.create_presentation_request()
 
         vp = create_verifiable_presentation(vc, challenge="wrong_nonce_value", holder_did="did:key:h1", signing_key=holder_key)
-        result = verifier.submit_presentation(req["session_id"], vp_token=vp, verification_key=holder_key.public_key())
+        result = verifier.submit_presentation(req["session_id"], vp_token=vp)
         assert result["verified"] is False
         assert "challenge" in result.get("proof_error", "").lower()
         status = verifier.get_session_status(req["session_id"])
@@ -1469,16 +1659,17 @@ class TestOpenID4VCIVPIntegration:
 
     def test_ct_cf_040_vp_type_mismatch_rejected(self):
         """CT-CF-040: VP with wrong credential type must be rejected."""
-        issuer = OpenID4VCIssuer()
+        issuer = OpenID4VCIssuer(require_status_list=False)
         offer = issuer.create_credential_offer(mandate=_make_test_mandate())
         code = offer["grants"]["urn:ietf:params:oauth:grant-type:pre-authorized_code"]["pre-authorized_code"]
         tok = issuer.token_endpoint(code)
         cred_resp = issuer.credential_endpoint(tok["access_token"], c_nonce=tok["c_nonce"])
         vc = cred_resp["credential"]
 
-        verifier = OpenID4VPVerifier()
+        verifier = OpenID4VPVerifier(require_revocation_status=False)
+        verifier.register_trusted_issuer(issuer.issuer_did, issuer.verification_key)
         req = verifier.create_presentation_request(credential_types=["SomeOtherCredential"])
-        result = verifier.submit_presentation(req["session_id"], vp_token=vc, verification_key=issuer.verification_key)
+        result = verifier.submit_presentation(req["session_id"], vp_token=vc)
         assert result["verified"] is False
         assert result["error"] == "credential_type_mismatch"
         status = verifier.get_session_status(req["session_id"])
@@ -1535,17 +1726,17 @@ class TestCTCFSecurityHardening:
 
     def test_sd_jwt_redacts_claims_from_payload(self):
         """CT-CF-020: Redacted claims MUST NOT appear in issuer payload."""
-        from gauth_core.vc.sd_jwt import create_sd_jwt, _base64url_decode
+        from gauth_core.vc.sd_jwt import _base64url_decode
         import json
 
-        vc_payload = {
-            "credentialSubject": {
+        result = _create_test_sd_jwt(
+            {
                 "mandate_id": "m-123",
                 "governance_profile": "strict",
                 "secret_field": "sensitive-value",
-            }
-        }
-        result = create_sd_jwt(vc_payload, redacted_claims=["secret_field"])
+            },
+            redacted_claims=["secret_field"],
+        )
 
         jwt_parts = result["compact"].split("~")[0].split(".")
         payload_json = _base64url_decode(jwt_parts[1]).decode()
@@ -1555,43 +1746,34 @@ class TestCTCFSecurityHardening:
         assert "secret_field" not in subject
         assert "mandate_id" in subject
         assert "governance_profile" in subject
+        assert payload["_sd_alg"] == "sha-256"
+        assert len(subject["_sd"]) == 1
 
     def test_sd_jwt_verify_fails_on_tampered_disclosure(self):
         """CT-CF-021: Tampered disclosures MUST yield valid=False."""
-        from gauth_core.vc.sd_jwt import create_sd_jwt, verify_sd_jwt_disclosures
-
-        vc_payload = {
-            "credentialSubject": {
-                "mandate_id": "m-123",
-                "secret_field": "sensitive",
-            }
-        }
-        result = create_sd_jwt(vc_payload, redacted_claims=["secret_field"])
+        result = _create_test_sd_jwt(
+            {"mandate_id": "m-123", "secret_field": "sensitive"},
+            redacted_claims=["secret_field"],
+        )
 
         parts = result["compact"].split("~")
         jwt_part = parts[0]
         tampered = jwt_part + "~INVALID_DISCLOSURE_DATA~"
-        verification = verify_sd_jwt_disclosures(tampered)
+        verification = _verify_test_sd_jwt(tampered)
         assert verification["valid"] is False
 
     def test_sd_jwt_verify_fails_on_empty_jwt(self):
         """CT-CF-022: Empty JWT part MUST yield valid=False."""
-        from gauth_core.vc.sd_jwt import verify_sd_jwt_disclosures
-        result = verify_sd_jwt_disclosures("")
+        result = _verify_test_sd_jwt("")
         assert result["valid"] is False
 
     def test_sd_jwt_verify_valid_disclosures_pass(self):
         """CT-CF-023: Valid disclosures from create_sd_jwt MUST verify."""
-        from gauth_core.vc.sd_jwt import create_sd_jwt, verify_sd_jwt_disclosures
-
-        vc_payload = {
-            "credentialSubject": {
-                "mandate_id": "m-456",
-                "secret_field": "hidden",
-            }
-        }
-        result = create_sd_jwt(vc_payload, redacted_claims=["secret_field"])
-        verification = verify_sd_jwt_disclosures(result["compact"])
+        result = _create_test_sd_jwt(
+            {"mandate_id": "m-456", "secret_field": "hidden"},
+            redacted_claims=["secret_field"],
+        )
+        verification = _verify_test_sd_jwt(result["compact"])
         assert verification["valid"] is True
         assert "secret_field" in verification["revealed_claims"]
 
@@ -1662,28 +1844,31 @@ class TestCTCFSecurityHardening:
 
     def test_sd_jwt_no_redaction_keeps_all_claims(self):
         """CT-CF-027: No redaction preserves all claims in payload."""
-        from gauth_core.vc.sd_jwt import create_sd_jwt, _base64url_decode
+        from gauth_core.vc.sd_jwt import _base64url_decode
         import json
 
-        vc_payload = {
-            "credentialSubject": {
-                "mandate_id": "m-789",
-                "governance_profile": "minimal",
-            }
-        }
-        result = create_sd_jwt(vc_payload, redacted_claims=[])
+        result = _create_test_sd_jwt(
+            {"mandate_id": "m-789", "governance_profile": "minimal"},
+            redacted_claims=[],
+        )
         jwt_parts = result["compact"].split("~")[0].split(".")
         payload_json = _base64url_decode(jwt_parts[1]).decode()
         payload = json.loads(payload_json)
         subject = payload.get("credentialSubject", {})
         assert subject["mandate_id"] == "m-789"
         assert subject["governance_profile"] == "minimal"
-        assert "_sd" not in payload
+        assert "_sd" not in subject
+        assert "_sd_alg" not in payload
 
     def test_data_integrity_proof_uses_ecdsa_cryptosuite(self):
         """CT-CF-028: Proof MUST use ecdsa-rdfc-2019 cryptosuite."""
+        from cryptography.hazmat.primitives.asymmetric import ec
         from gauth_core.vc.serializer import create_data_integrity_proof, ECDSA_CRYPTOSUITE
-        proof = create_data_integrity_proof({"test": True})
+        proof = create_data_integrity_proof(
+            {"test": True},
+            verification_method="did:web:issuer.example#key-1",
+            signing_key=ec.generate_private_key(ec.SECP256R1()),
+        )
         assert proof["cryptosuite"] == ECDSA_CRYPTOSUITE
         assert proof["cryptosuite"] == "ecdsa-rdfc-2019"
 
@@ -1731,7 +1916,11 @@ class TestCTCFSecurityHardening:
         public_key = private_key.public_key()
 
         vc = {"id": "urn:test:tamper", "type": ["VerifiableCredential"]}
-        proof = create_data_integrity_proof(vc, signing_key=private_key)
+        proof = create_data_integrity_proof(
+            vc,
+            verification_method="did:web:issuer.example#key-1",
+            signing_key=private_key,
+        )
 
         vc_tampered = {"id": "urn:test:TAMPERED", "type": ["VerifiableCredential"], "proof": proof}
         result = verify_data_integrity_proof(vc_tampered, verification_key=public_key)
@@ -1747,7 +1936,11 @@ class TestCTCFSecurityHardening:
         wrong_key = ec.generate_private_key(ec.SECP256R1()).public_key()
 
         vc = {"id": "urn:test:wrongkey"}
-        proof = create_data_integrity_proof(vc, signing_key=sign_key)
+        proof = create_data_integrity_proof(
+            vc,
+            verification_method="did:web:issuer.example#key-1",
+            signing_key=sign_key,
+        )
 
         vc_with_proof = {**vc, "proof": proof}
         result = verify_data_integrity_proof(vc_with_proof, verification_key=wrong_key)
@@ -1820,6 +2013,7 @@ class TestDelegationConstraintNarrowing:
             },
             budget_cents=1000,
             ttl_seconds=3600,
+            idempotency_key="ct-mgmt-031",
         )
 
         child = repo.get(result["mandate_id"])
@@ -1870,6 +2064,7 @@ class TestDelegationConstraintNarrowing:
             },
             budget_cents=1000,
             ttl_seconds=3600,
+            idempotency_key="ct-mgmt-032",
         )
 
         child = repo.get(result["mandate_id"])

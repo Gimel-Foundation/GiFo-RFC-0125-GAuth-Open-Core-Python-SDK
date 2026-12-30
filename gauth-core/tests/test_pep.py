@@ -2,9 +2,17 @@
 
 import pytest
 from datetime import datetime, timedelta, timezone
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from gauth_core.pep.engine import PEPEngine
+from gauth_core.pep.policy import ActionPolicy
 from gauth_core.storage.memory import InMemoryMandateRepository
+from gauth_core.utils.checksums import compute_scope_checksum
+from gauth_core.vc.serializer import create_data_integrity_proof
+
+
+_TEST_ISSUER = "did:web:issuer.example.test"
+_TEST_SIGNING_KEY = ec.generate_private_key(ec.SECP256R1())
 
 
 def _valid_credential(**overrides):
@@ -23,6 +31,10 @@ def _valid_credential(**overrides):
         "denied_paths": [".env", "secrets/"],
         "allowed_sectors": [],
         "allowed_regions": [],
+        "allowed_transactions": [],
+        "allowed_decisions": [],
+        "transaction_matrix": {},
+        "active_modules": [],
         "approval_mode": "autonomous",
         "budget_total_cents": 10000,
         "budget_remaining_cents": 5000,
@@ -37,6 +49,30 @@ def _valid_credential(**overrides):
         "session_limits": {"max_tool_calls": 500, "max_session_duration_minutes": 240},
     }
     base.update(overrides)
+    scope = {
+        "governance_profile": base["governance_profile"],
+        "phase": base["phase"],
+        "core_verbs": base["core_verbs"],
+        "platform_permissions": base["platform_permissions"],
+        "active_modules": base["active_modules"],
+        "allowed_paths": base["allowed_paths"],
+        "denied_paths": base["denied_paths"],
+        "allowed_sectors": base["allowed_sectors"],
+        "allowed_regions": base["allowed_regions"],
+        "allowed_transactions": base["allowed_transactions"],
+        "transaction_matrix": base["transaction_matrix"],
+        "allowed_decisions": base["allowed_decisions"],
+    }
+    issuer = base.get("issuer") or _TEST_ISSUER
+    base["issuer"] = issuer
+    base["scope"] = scope
+    if "scope_checksum" not in overrides:
+        base["scope_checksum"] = compute_scope_checksum(scope)
+    base["proof"] = create_data_integrity_proof(
+        base,
+        verification_method=f"{issuer}#key-1",
+        signing_key=_TEST_SIGNING_KEY,
+    )
     return base
 
 
@@ -48,9 +84,29 @@ def _context(agent_id="agent_1", **kwargs):
     return {"agent_id": agent_id, "timestamp": datetime.now(timezone.utc).isoformat(), **kwargs}
 
 
+def _engine(
+    repository=None,
+    adapter_registry=None,
+    auth_pep_client=None,
+    stateless_actions=frozenset({"file.read"}),
+):
+    return PEPEngine(
+        repository=repository,
+        adapter_registry=adapter_registry,
+        auth_pep_client=auth_pep_client,
+        trusted_issuers={_TEST_ISSUER: _TEST_SIGNING_KEY.public_key()},
+        stateless_actions=stateless_actions,
+        action_policies={
+            "file.read": ActionPolicy(allowed_parameters=frozenset()),
+            "file.write": ActionPolicy(allowed_parameters=frozenset()),
+            "shell.execute": ActionPolicy(allowed_parameters=frozenset()),
+        },
+    )
+
+
 @pytest.fixture
 def engine():
-    return PEPEngine()
+    return _engine()
 
 
 class TestPermitDecision:
@@ -172,7 +228,7 @@ class TestConstrainDecision:
             "requirements": {},
             "budget_state": {"total_cents": 10000, "remaining_cents": 5000, "consumed_cents": 5000},
         })
-        engine = PEPEngine(repository=repo)
+        engine = _engine(repository=repo, stateless_actions=frozenset())
         cred = _valid_credential(
             approval_mode="supervised",
             core_verbs={
@@ -251,10 +307,10 @@ class TestDelegationTwoPass:
 
 class TestFailClosed:
     def test_stateful_no_repo_denies(self):
-        engine = PEPEngine(repository=None)
+        engine = _engine(repository=None, stateless_actions=frozenset())
         result = engine.enforce_action(
             credential=_valid_credential(),
-            action=_action(),
+            action=_action("file.write"),
             context=_context(enforcement_mode="stateful"),
         )
         assert result["decision"] == "DENY"
@@ -262,10 +318,10 @@ class TestFailClosed:
 
     def test_stateful_missing_mandate_denies(self):
         repo = InMemoryMandateRepository()
-        engine = PEPEngine(repository=repo)
+        engine = _engine(repository=repo, stateless_actions=frozenset())
         result = engine.enforce_action(
             credential=_valid_credential(mandate_id="mdt_nonexistent"),
-            action=_action(),
+            action=_action("file.write"),
             context=_context(enforcement_mode="stateful"),
         )
         assert result["decision"] == "DENY"
@@ -273,10 +329,10 @@ class TestFailClosed:
 
     def test_stateful_empty_mandate_id_denies(self):
         repo = InMemoryMandateRepository()
-        engine = PEPEngine(repository=repo)
+        engine = _engine(repository=repo, stateless_actions=frozenset())
         result = engine.enforce_action(
             credential=_valid_credential(mandate_id=""),
-            action=_action(),
+            action=_action("file.write"),
             context=_context(enforcement_mode="stateful"),
         )
         assert result["decision"] == "DENY"
@@ -300,13 +356,184 @@ class TestModeSelection:
         )
         assert result["audit"]["enforcement_mode"] == "stateful"
 
-    def test_explicit_mode_override(self, engine):
+    def test_request_mode_cannot_override_trusted_policy(self, engine):
         result = engine.enforce_action(
             credential=_valid_credential(),
             action=_action(),
             context=_context(enforcement_mode="stateful"),
         )
+        assert result["audit"]["enforcement_mode"] == "stateless"
+
+    def test_request_cannot_select_stateless_for_unlisted_action(self):
+        repo = InMemoryMandateRepository()
+        engine = _engine(repository=repo, stateless_actions=frozenset())
+        result = engine.enforce_action(
+            credential=_valid_credential(),
+            action=_action("file.read"),
+            context=_context(enforcement_mode="stateless"),
+        )
+        assert result["decision"] == "DENY"
         assert result["audit"]["enforcement_mode"] == "stateful"
+        assert any(
+            check["violation_code"] == "STATEFUL_MANDATE_NOT_FOUND"
+            for check in result["violations"]
+        )
+
+    def test_request_cannot_bypass_suspended_mandate(self):
+        credential = _valid_credential()
+        mandate = _make_live_mandate(credential)
+        mandate["status"] = "SUSPENDED"
+        repo = InMemoryMandateRepository()
+        repo.create(mandate)
+        engine = _engine(repository=repo, stateless_actions=frozenset())
+
+        result = engine.enforce_action(
+            credential=credential,
+            action=_action("file.read"),
+            context=_context(enforcement_mode="stateless"),
+        )
+
+        assert result["decision"] == "DENY"
+        assert result["audit"]["enforcement_mode"] == "stateful"
+        assert any(check["violation_code"] == "MANDATE_NOT_ACTIVE" for check in result["violations"])
+
+
+class TestTrustedRequestConfiguration:
+    def test_missing_signature_is_denied(self, engine):
+        credential = _valid_credential()
+        credential.pop("proof")
+        result = engine.enforce_action(
+            credential=credential,
+            action=_action(),
+            context=_context(),
+        )
+        assert result["decision"] == "DENY"
+        assert result["violations"][0]["violation_code"] == "CREDENTIAL_PROOF_MISSING"
+
+    def test_unknown_issuer_is_denied(self, engine):
+        result = engine.enforce_action(
+            credential=_valid_credential(issuer="did:web:unknown.example"),
+            action=_action(),
+            context=_context(),
+        )
+        assert result["decision"] == "DENY"
+        assert result["violations"][0]["violation_code"] == "CREDENTIAL_ISSUER_UNTRUSTED"
+
+    def test_changed_permission_after_signing_is_denied(self, engine):
+        credential = _valid_credential()
+        credential["core_verbs"]["file.read"] = {"allowed": False}
+        result = engine.enforce_action(
+            credential=credential,
+            action=_action(),
+            context=_context(),
+        )
+        assert result["decision"] == "DENY"
+        assert result["violations"][0]["violation_code"] == "CREDENTIAL_PROOF_INVALID"
+
+    def test_checksum_mismatch_is_denied(self, engine):
+        result = engine.enforce_action(
+            credential=_valid_credential(scope_checksum="sha256:wrong"),
+            action=_action(),
+            context=_context(),
+        )
+        assert result["decision"] == "DENY"
+        assert result["violations"][0]["violation_code"] == "CREDENTIAL_CHECKSUM_MISMATCH"
+
+    def test_unknown_action_is_denied_without_policy(self, engine):
+        result = engine.enforce_action(
+            credential=_valid_credential(),
+            action=_action("database.delete", "customers"),
+            context=_context(),
+        )
+        assert result["decision"] == "DENY"
+        assert result["violations"][0]["violation_code"] == "ACTION_POLICY_NOT_CONFIGURED"
+
+    def test_required_action_details_are_enforced(self):
+        engine = PEPEngine(
+            trusted_issuers={_TEST_ISSUER: _TEST_SIGNING_KEY.public_key()},
+            action_policies={
+                "purchase": ActionPolicy(
+                    required_parameters=frozenset({"amount_cents", "region"}),
+                    allowed_values={"region": frozenset({"US", "CA"})},
+                    allowed_parameters=frozenset({"amount_cents", "region"}),
+                ),
+            },
+        )
+        result = engine.enforce_action(
+            credential=_valid_credential(),
+            action={"verb": "purchase", "resource": "cart", "parameters": {"region": "US"}},
+            context=_context(),
+        )
+        assert result["decision"] == "DENY"
+        assert result["violations"][0]["violation_code"] == "ACTION_DETAILS_MISSING"
+
+    def test_unlisted_action_parameter_is_denied_by_engine(self):
+        engine = PEPEngine(
+            trusted_issuers={_TEST_ISSUER: _TEST_SIGNING_KEY.public_key()},
+            action_policies={
+                "purchase": {
+                    "allowed_parameters": ["amount_cents", "region"],
+                    "required_parameters": ["amount_cents", "region"],
+                },
+            },
+        )
+        result = engine.enforce_action(
+            credential=_valid_credential(),
+            action={
+                "verb": "purchase",
+                "resource": "cart",
+                "parameters": {
+                    "amount_cents": 1200,
+                    "region": "US",
+                    "email": "person@example.test",
+                },
+            },
+            context=_context(),
+        )
+        assert result["decision"] == "DENY"
+        assert result["violations"][0]["violation_code"] == "ACTION_PARAMETER_NOT_ALLOWED"
+
+    def test_unapproved_region_is_denied(self):
+        engine = PEPEngine(
+            trusted_issuers={_TEST_ISSUER: _TEST_SIGNING_KEY.public_key()},
+            action_policies={
+                "purchase": ActionPolicy(
+                    required_parameters=frozenset({"amount_cents", "region"}),
+                    allowed_values={"region": frozenset({"US", "CA"})},
+                    allowed_parameters=frozenset({"amount_cents", "region"}),
+                ),
+            },
+        )
+        result = engine.enforce_action(
+            credential=_valid_credential(),
+            action={
+                "verb": "purchase",
+                "resource": "cart",
+                "parameters": {"amount_cents": 1200, "region": "XX"},
+            },
+            context=_context(),
+        )
+        assert result["decision"] == "DENY"
+        assert result["violations"][0]["violation_code"] == "ACTION_DETAIL_NOT_ALLOWED"
+
+    def test_action_policy_accepts_a_single_string_allowlist_value(self):
+        policy = ActionPolicy(
+            allowed_values={"region": "US"},
+            allowed_parameters=frozenset({"region"}),
+        )
+        assert policy.validate({"region": "US"}) == []
+        assert policy.validate({"region": "U"})[0][0] == "ACTION_DETAIL_NOT_ALLOWED"
+
+    def test_action_policy_rejects_unlisted_parameters(self):
+        policy = ActionPolicy(allowed_parameters=frozenset({"region"}))
+        assert policy.validate({"region": "US"}) == []
+        assert policy.validate({"region": "US", "email": "person@example.test"}) == [
+            ("ACTION_PARAMETER_NOT_ALLOWED", "email")
+        ]
+
+    def test_action_policy_requires_required_parameters_to_be_allowlisted(self):
+        with pytest.raises(ValueError, match="explicitly allowed"):
+            ActionPolicy(required_parameters=frozenset({"amount_cents"}))
 
 
 class TestBatchEnforce:
@@ -344,7 +571,7 @@ class TestEnforcementPolicy:
             def escalate(self, request):
                 return {"decision": "PERMIT"}
 
-        engine = PEPEngine(auth_pep_client=FakeAuthPEP())
+        engine = _engine(auth_pep_client=FakeAuthPEP(), stateless_actions=frozenset())
         policy = engine.get_enforcement_policy()
         assert policy["hybrid_cascade"] is True
 
@@ -410,7 +637,7 @@ class TestHybridCascadeEscalation:
 
         cred = _constrain_credential()
         repo = _repo_with_mandate(cred)
-        engine = PEPEngine(repository=repo, auth_pep_client=FakeAuthPEP())
+        engine = _engine(repository=repo, auth_pep_client=FakeAuthPEP(), stateless_actions=frozenset())
         result = engine.enforce_action(
             credential=cred,
             action=_action("file.write", "src/main.py"),
@@ -428,7 +655,7 @@ class TestHybridCascadeEscalation:
 
         cred = _constrain_credential()
         repo = _repo_with_mandate(cred)
-        engine = PEPEngine(repository=repo, auth_pep_client=FakeAuthPEP())
+        engine = _engine(repository=repo, auth_pep_client=FakeAuthPEP(), stateless_actions=frozenset())
         result = engine.enforce_action(
             credential=cred,
             action=_action("file.write", "src/main.py"),
@@ -446,7 +673,7 @@ class TestHybridCascadeEscalation:
 
         cred = _constrain_credential()
         repo = _repo_with_mandate(cred)
-        engine = PEPEngine(repository=repo, auth_pep_client=FailingAuthPEP())
+        engine = _engine(repository=repo, auth_pep_client=FailingAuthPEP(), stateless_actions=frozenset())
         result = engine.enforce_action(
             credential=cred,
             action=_action("file.write", "src/main.py"),
@@ -461,7 +688,7 @@ class TestHybridCascadeEscalation:
     def test_no_escalation_without_auth_pep(self):
         cred = _constrain_credential()
         repo = _repo_with_mandate(cred)
-        engine = PEPEngine(repository=repo)
+        engine = _engine(repository=repo, stateless_actions=frozenset())
         result = engine.enforce_action(
             credential=cred,
             action=_action("file.write", "src/main.py"),
@@ -478,7 +705,7 @@ class TestHybridCascadeEscalation:
 
         cred = _valid_credential()
         repo = _repo_with_mandate(cred)
-        engine = PEPEngine(repository=repo, auth_pep_client=ShouldNotBeCalled())
+        engine = _engine(repository=repo, auth_pep_client=ShouldNotBeCalled())
         result = engine.enforce_action(
             credential=cred,
             action=_action("file.read", "src/main.py"),
@@ -493,7 +720,7 @@ class TestHybridCascadeEscalation:
 
         cred = _valid_credential()
         repo = _repo_with_mandate(cred)
-        engine = PEPEngine(repository=repo, auth_pep_client=ShouldNotBeCalled())
+        engine = _engine(repository=repo, auth_pep_client=ShouldNotBeCalled())
         result = engine.enforce_action(
             credential=cred,
             action=_action("shell.execute", "src/main.py"),

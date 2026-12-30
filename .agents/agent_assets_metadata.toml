@@ -7,3 +7,30 @@ uri = "file://docs/contribution-and-release-policy.md"
 type = "text"
 title = "GAuth SDK — Contribution and Release Policy v1.0"
 logical_id = "ffc15db7-02fe-4d6c-89c4-3bf2d80581a5"
+
+[[outputs]]
+id = "JaK5wgyUV1uejkQumgpiM"
+uri = "file://gauth-core/SDK_AUDIT_REPORT.pdf"
+type = "pdf"
+title = "Updated GAuth SDK Review (PDF)"
+description = "Section 7 now separates each partially fixed PDF gap’s current status and unverified point into two labeled lines."
+logical_id = "14d4243e-8fc5-483e-bd49-4415848a596a"
+content_hash = "sha256:7498963cf675e4f85a94fdbb2832193959dbd9e6874f39099de19b3cb4bf2106"
+size = 254779
+mtime_ms = 1797511443577
+storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:1a1b5acf-19db-442a-beee-252b9036dba4/14d4243e-8fc5-483e-bd49-4415848a596a/086f795f-e04d-4bea-a9ff-46dde3f5ea53"
+storage_version_token = "1797511456126729"
+content_type = "application/pdf"
+[[outputs]]
+id = "rqxEPO23J44N9BKl4qIDt"
+uri = "file://gauth-core/RFC125GAuthPythonSDKReviewGapAnalysisChecklist.pdf"
+type = "pdf"
+title = "GAuth Python SDK 360-Degree Review & Gap Analysis Checklist"
+description = "Updated checklist wording to distinguish company decisions from SDK integrator setup responsibilities."
+logical_id = "e4d09324-2226-4507-8cd6-cbdac95ec7a0"
+content_hash = "sha256:151c5334ce6954651f2e77476f0189f3ad56bc95896f3699124b7a2240feb7f3"
+size = 124550
+mtime_ms = 1798040300569
+storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:1a1b5acf-19db-442a-beee-252b9036dba4/e4d09324-2226-4507-8cd6-cbdac95ec7a0/3d4a74aa-d159-4de0-8e2b-2859e7100512"
+storage_version_token = "1798040326924869"
+content_type = "application/pdf"

@@ -55,6 +55,8 @@ class PoASnapshot(BaseModel):
     aud: str | None = None
     jti: str | None = None
     status: str = "ACTIVE"
+    scope: dict[str, Any] = Field(default_factory=dict)
+    proof: dict[str, Any] | None = None
 
 
 class EnforcementRequest(BaseModel):

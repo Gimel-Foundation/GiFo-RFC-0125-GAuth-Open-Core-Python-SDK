@@ -1,0 +1,3 @@
+- [Nested Python package installs](nested-python-package-installs.md) — workspace package installation may change root metadata rather than the nested SDK manifest.
+- [SDK hosting and configuration](sdk-hosting-and-configuration.md) — company owners approve setup choices; SDK integrators install the SDK and configure the host application.
+- [SD-JWT JOSE compatibility](sd-jwt-jose-compatibility.md) — keep the signing library compatible with the SDK’s Python 3.10 minimum.

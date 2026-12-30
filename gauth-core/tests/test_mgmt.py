@@ -1,5 +1,8 @@
 """Tests for the Management Service — mandate lifecycle operations."""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 import pytest
 
 from gauth_core.mgmt.service import MandateManagementService, ManagementError
@@ -128,9 +131,56 @@ class TestBudget:
     def test_increase_additive_only(self, service):
         created = service.create_mandate(_valid_mandate_data())
         service.activate_mandate(created["mandate_id"], "user_1")
-        result = service.increase_budget(created["mandate_id"], 5000, "user_1")
+        result = service.increase_budget(
+            created["mandate_id"], 5000, "user_1", "budget-increase-1"
+        )
         assert result["new_total_cents"] == 15000
         assert result["remaining_cents"] == 15000
+
+    def test_budget_increase_retry_is_idempotent(self, service):
+        created = service.create_mandate(_valid_mandate_data())
+        mandate_id = created["mandate_id"]
+        service.activate_mandate(mandate_id, "user_1")
+
+        first = service.increase_budget(mandate_id, 5000, "user_1", "increase-retry-1")
+        replay = service.increase_budget(mandate_id, 5000, "user_1", "increase-retry-1")
+
+        assert replay["idempotent_replay"] is True
+        assert first["new_total_cents"] == replay["new_total_cents"] == 15000
+        assert service.get_budget_state(mandate_id)["total_cents"] == 15000
+
+    def test_budget_increase_key_cannot_be_reused_for_different_amount(self, service):
+        created = service.create_mandate(_valid_mandate_data())
+        mandate_id = created["mandate_id"]
+        service.activate_mandate(mandate_id, "user_1")
+        service.increase_budget(mandate_id, 1000, "user_1", "increase-key")
+
+        with pytest.raises(ManagementError) as exc_info:
+            service.increase_budget(mandate_id, 2000, "user_1", "increase-key")
+
+        assert exc_info.value.code == ManagementErrorCode.IDEMPOTENCY_KEY_REUSED
+
+    def test_parallel_budget_increases_do_not_lose_updates(self, service):
+        created = service.create_mandate(_valid_mandate_data())
+        mandate_id = created["mandate_id"]
+        service.activate_mandate(mandate_id, "user_1")
+        barrier = Barrier(8)
+
+        def increase(index):
+            barrier.wait()
+            return service.increase_budget(
+                mandate_id,
+                100,
+                "user_1",
+                f"parallel-increase-{index}",
+            )
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(increase, range(8)))
+
+        budget = service.get_budget_state(mandate_id)
+        assert budget["total_cents"] == 10800
+        assert budget["remaining_cents"] == 10800
 
     def test_consume_budget(self, service):
         created = service.create_mandate(_valid_mandate_data())
@@ -175,6 +225,53 @@ class TestBudget:
         mandate = service.get_mandate(created["mandate_id"])
         assert mandate["status"] == "BUDGET_EXCEEDED"
 
+    def test_overspending_is_rejected_without_charging_the_request(self, service):
+        created = service.create_mandate(_valid_mandate_data())
+        service.activate_mandate(created["mandate_id"], "user_1")
+        service.consume_budget(
+            created["mandate_id"], "req_first", 7000, "file.write", "first"
+        )
+
+        with pytest.raises(ManagementError) as exc_info:
+            service.consume_budget(
+                created["mandate_id"], "req_too_large", 4000, "file.write", "second"
+            )
+
+        assert exc_info.value.code == ManagementErrorCode.BUDGET_EXCEEDED
+        assert service.get_budget_state(created["mandate_id"])["remaining_cents"] == 3000
+        assert service._repo.check_consumption_idempotency("req_too_large") is False
+
+    def test_parallel_budget_spends_never_overspend(self, service):
+        created = service.create_mandate(_valid_mandate_data())
+        mandate_id = created["mandate_id"]
+        service.activate_mandate(mandate_id, "user_1")
+        barrier = Barrier(8)
+
+        def spend(index):
+            barrier.wait()
+            try:
+                return service.consume_budget(
+                    mandate_id,
+                    f"parallel-{index}",
+                    2000,
+                    "file.write",
+                    f"file-{index}",
+                )["accepted"]
+            except ManagementError as exc:
+                assert exc.code in {
+                    ManagementErrorCode.BUDGET_EXCEEDED,
+                    ManagementErrorCode.MANDATE_NOT_ACTIVE,
+                }
+                return False
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            outcomes = list(pool.map(spend, range(8)))
+
+        assert sum(outcomes) == 5
+        budget = service.get_budget_state(mandate_id)
+        assert budget["remaining_cents"] == 0
+        assert budget["consumed_cents"] == 10000
+
 
 class TestTTL:
     def test_extend_additive(self, service):
@@ -195,6 +292,7 @@ class TestDelegation:
             2000,
             3600,
             "agent_1",
+            "create_delegation",
         )
         assert result["status"] == "ACTIVE"
         assert result["delegation_depth"] == 1
@@ -206,6 +304,7 @@ class TestDelegation:
         with pytest.raises(ManagementError) as exc_info:
             service.create_delegation(
                 created["mandate_id"], "sub_agent", {}, 50000, 3600, "agent_1",
+                "delegation_budget_exceeded",
             )
         assert exc_info.value.code == ManagementErrorCode.DELEGATION_BUDGET_EXCEEDED
 
@@ -214,15 +313,98 @@ class TestDelegation:
         service.activate_mandate(created["mandate_id"], "user_1")
         service.create_delegation(
             created["mandate_id"], "sub_agent_1", {}, 4000, 3600, "agent_1",
+            "reservation_1",
         )
         service.create_delegation(
             created["mandate_id"], "sub_agent_2", {}, 4000, 3600, "agent_1",
+            "reservation_2",
         )
         with pytest.raises(ManagementError) as exc_info:
             service.create_delegation(
                 created["mandate_id"], "sub_agent_3", {}, 4000, 3600, "agent_1",
+                "reservation_3",
             )
         assert exc_info.value.code == ManagementErrorCode.DELEGATION_BUDGET_EXCEEDED
+
+    def test_delegation_retry_with_same_key_does_not_reserve_twice(self, service):
+        created = service.create_mandate(_valid_mandate_data())
+        parent_id = created["mandate_id"]
+        service.activate_mandate(parent_id, "user_1")
+        args = (parent_id, "sub_agent_1", {}, 2000, 3600, "agent_1", "retry-1")
+
+        first = service.create_delegation(*args)
+        replay = service.create_delegation(*args)
+
+        assert first["mandate_id"] == replay["mandate_id"]
+        assert replay["idempotent_replay"] is True
+        assert service.get_budget_state(parent_id)["reserved_for_delegations_cents"] == 2000
+
+    def test_parallel_delegation_retries_with_same_key_create_only_one_child(self, service):
+        created = service.create_mandate(_valid_mandate_data())
+        parent_id = created["mandate_id"]
+        service.activate_mandate(parent_id, "user_1")
+        barrier = Barrier(2)
+
+        def create():
+            barrier.wait()
+            return service.create_delegation(
+                parent_id,
+                "same-agent",
+                {},
+                2000,
+                3600,
+                "agent_1",
+                "parallel-same-key",
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = list(pool.map(lambda _: create(), range(2)))
+
+        assert first["mandate_id"] == second["mandate_id"]
+        assert service.get_budget_state(parent_id)["reserved_for_delegations_cents"] == 2000
+
+    def test_delegation_idempotency_key_cannot_be_reused_for_different_input(self, service):
+        created = service.create_mandate(_valid_mandate_data())
+        parent_id = created["mandate_id"]
+        service.activate_mandate(parent_id, "user_1")
+        service.create_delegation(
+            parent_id, "agent-a", {}, 1000, 3600, "agent_1", "same-key"
+        )
+
+        with pytest.raises(ManagementError) as exc_info:
+            service.create_delegation(
+                parent_id, "agent-b", {}, 1000, 3600, "agent_1", "same-key"
+            )
+
+        assert exc_info.value.code == ManagementErrorCode.IDEMPOTENCY_KEY_REUSED
+
+    def test_parallel_delegations_cannot_reserve_more_than_parent_budget(self, service):
+        created = service.create_mandate(_valid_mandate_data())
+        parent_id = created["mandate_id"]
+        service.activate_mandate(parent_id, "user_1")
+        barrier = Barrier(8)
+
+        def delegate(index):
+            barrier.wait()
+            try:
+                return service.create_delegation(
+                    parent_id,
+                    f"sub-agent-{index}",
+                    {},
+                    2000,
+                    3600,
+                    "agent_1",
+                    f"parallel-delegation-{index}",
+                )
+            except ManagementError as exc:
+                assert exc.code == ManagementErrorCode.DELEGATION_BUDGET_EXCEEDED
+                return None
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(delegate, range(8)))
+
+        assert sum(result is not None for result in results) == 5
+        assert service.get_budget_state(parent_id)["reserved_for_delegations_cents"] == 10000
 
     def test_delegation_scope_narrowing(self, service):
         data = _valid_mandate_data()
@@ -236,6 +418,7 @@ class TestDelegation:
             2000,
             3600,
             "agent_1",
+            "scope_narrowing",
         )
         child = service.get_mandate(result["mandate_id"])
         assert child["scope"]["allowed_paths"] == ["src/"]
@@ -256,6 +439,7 @@ class TestDelegation:
             2000,
             3600,
             "agent_1",
+            "platform_narrowing",
         )
         child = service.get_mandate(result["mandate_id"])
         pp = child["scope"]["platform_permissions"]
@@ -278,6 +462,7 @@ class TestDelegation:
             2000,
             3600,
             "agent_1",
+            "core_verbs_narrowing",
         )
         child = service.get_mandate(result["mandate_id"])
         assert child["scope"]["core_verbs"]["delete"]["allowed"] is False
@@ -296,6 +481,7 @@ class TestDelegation:
             2000,
             3600,
             "agent_1",
+            "approval_monotonic",
         )
         child = service.get_mandate(result["mandate_id"])
         assert child["scope"]["core_verbs"]["write"]["requires_approval"] is True
@@ -312,6 +498,7 @@ class TestDelegation:
             2000,
             3600,
             "agent_1",
+            "immutable_profile",
         )
         child = service.get_mandate(result["mandate_id"])
         assert child["scope"]["governance_profile"] == parent_profile
@@ -326,6 +513,7 @@ class TestDelegation:
             2000,
             3600,
             "agent_1",
+            "unknown_scope_key",
         )
         child = service.get_mandate(result["mandate_id"])
         assert "nonexistent_key" not in child["scope"]
@@ -335,6 +523,7 @@ class TestDelegation:
         service.activate_mandate(parent["mandate_id"], "user_1")
         child = service.create_delegation(
             parent["mandate_id"], "sub_agent", {}, 2000, 3600, "agent_1",
+            "cascade_revocation",
         )
         result = service.revoke_mandate(parent["mandate_id"], "user_1", "security")
         assert child["mandate_id"] in result["cascaded_revocations"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -274,31 +275,56 @@ class MandateManagementService:
             "audit": audit,
         }
 
-    def increase_budget(self, mandate_id: str, additional_cents: int, increased_by: str) -> dict[str, Any]:
-        mandate = self._repo.get(mandate_id)
-        if not mandate:
-            raise ManagementError(ManagementErrorCode.MANDATE_NOT_FOUND, f"Mandate {mandate_id} not found")
-
-        if mandate["status"] not in {MandateStatus.ACTIVE.value, MandateStatus.SUSPENDED.value}:
-            raise ManagementError(ManagementErrorCode.MANDATE_NOT_ACTIVE, "Mandate must be ACTIVE or SUSPENDED")
-
+    def increase_budget(
+        self,
+        mandate_id: str,
+        additional_cents: int,
+        increased_by: str,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
         if additional_cents <= 0:
             raise ManagementError(ManagementErrorCode.BUDGET_DECREASE_NOT_ALLOWED, "Budget can only increase")
+        if not idempotency_key or len(idempotency_key) > 128:
+            raise ManagementError(
+                ManagementErrorCode.SCHEMA_VALIDATION_FAILED,
+                "idempotency_key must contain 1 to 128 characters",
+            )
 
-        budget = mandate.get("budget_state", {})
-        prev_total = budget.get("total_cents", 0)
-        prev_remaining = budget.get("remaining_cents", 0)
-        new_total = prev_total + additional_cents
-        new_remaining = prev_remaining + additional_cents
-
-        self._repo.update_budget(mandate_id, new_total, new_remaining)
+        result = self._repo.increase_budget_atomic(
+            mandate_id,
+            additional_cents,
+            idempotency_key,
+        )
+        if result["status"] == "not_found":
+            raise ManagementError(
+                ManagementErrorCode.MANDATE_NOT_FOUND,
+                f"Mandate {mandate_id} not found",
+            )
+        if result["status"] == "inactive":
+            raise ManagementError(
+                ManagementErrorCode.MANDATE_NOT_ACTIVE,
+                "Mandate must be ACTIVE or SUSPENDED",
+            )
+        if result["status"] == "idempotency_conflict":
+            raise ManagementError(
+                ManagementErrorCode.IDEMPOTENCY_KEY_REUSED,
+                "idempotency_key was already used for a different budget increase",
+            )
+        if result["status"] == "duplicate":
+            return {
+                "mandate_id": mandate_id,
+                "new_total_cents": result["total_cents"],
+                "remaining_cents": result["remaining_cents"],
+                "idempotent_replay": True,
+                "audit": {"operation": "BUDGET_INCREASE", "note": "duplicate_idempotent"},
+            }
         audit = self._audit(OperationType.BUDGET_INCREASE, increased_by, mandate_id)
 
         return {
             "mandate_id": mandate_id,
-            "previous_total_cents": prev_total,
-            "new_total_cents": new_total,
-            "remaining_cents": new_remaining,
+            "previous_total_cents": result["previous_total_cents"],
+            "new_total_cents": result["total_cents"],
+            "remaining_cents": result["remaining_cents"],
             "audit": audit,
         }
 
@@ -309,52 +335,63 @@ class MandateManagementService:
         consumed_cents: int,
         action_verb: str,
         resource: str,
+        performed_by: str = "pep_system",
     ) -> dict[str, Any]:
-        if self._repo.check_consumption_idempotency(enforcement_request_id):
-            mandate = self._repo.get(mandate_id)
-            budget = mandate.get("budget_state", {}) if mandate else {}
-            return {
-                "mandate_id": mandate_id,
-                "enforcement_request_id": enforcement_request_id,
-                "accepted": True,
-                "remaining_cents": budget.get("remaining_cents", 0),
-                "budget_exceeded": False,
-                "audit": {"operation": "BUDGET_CONSUME", "note": "duplicate_idempotent"},
-            }
-
-        mandate = self._repo.get(mandate_id)
-        if not mandate:
-            raise ManagementError(ManagementErrorCode.MANDATE_NOT_FOUND, f"Mandate {mandate_id} not found")
-
-        if mandate["status"] != MandateStatus.ACTIVE.value:
-            raise ManagementError(ManagementErrorCode.MANDATE_NOT_ACTIVE, "Mandate must be ACTIVE")
-
         if consumed_cents <= 0:
             raise ManagementError(
                 ManagementErrorCode.BUDGET_DECREASE_NOT_ALLOWED,
                 "consumed_cents must be > 0",
             )
+        if not enforcement_request_id or len(enforcement_request_id) > 128:
+            raise ManagementError(
+                ManagementErrorCode.SCHEMA_VALIDATION_FAILED,
+                "enforcement_request_id must contain 1 to 128 characters",
+            )
 
-        budget = mandate.get("budget_state", {})
-        remaining = budget.get("remaining_cents", 0)
-        new_remaining = max(0, remaining - consumed_cents)
-        new_total = budget.get("total_cents", 0)
+        result = self._repo.consume_budget_atomic(
+            mandate_id,
+            enforcement_request_id,
+            consumed_cents,
+        )
+        if result["status"] == "not_found":
+            raise ManagementError(
+                ManagementErrorCode.MANDATE_NOT_FOUND,
+                f"Mandate {mandate_id} not found",
+            )
+        if result["status"] == "inactive":
+            raise ManagementError(ManagementErrorCode.MANDATE_NOT_ACTIVE, "Mandate must be ACTIVE")
+        if result["status"] == "idempotency_conflict":
+            raise ManagementError(
+                ManagementErrorCode.IDEMPOTENCY_KEY_REUSED,
+                "enforcement_request_id was already used for a different budget request",
+            )
+        if result["status"] == "insufficient_budget":
+            raise ManagementError(
+                ManagementErrorCode.BUDGET_EXCEEDED,
+                "Budget consumption exceeds the available, unreserved budget",
+                {
+                    "available_cents": result["available_cents"],
+                    "requested_cents": consumed_cents,
+                },
+            )
+        if result["status"] == "duplicate":
+            return {
+                "mandate_id": mandate_id,
+                "enforcement_request_id": enforcement_request_id,
+                "accepted": True,
+                "remaining_cents": result["remaining_cents"],
+                "budget_exceeded": result["budget_exceeded"],
+                "audit": {"operation": "BUDGET_CONSUME", "note": "duplicate_idempotent"},
+            }
 
-        self._repo.record_consumption(mandate_id, enforcement_request_id, consumed_cents)
-        self._repo.update_budget(mandate_id, new_total, new_remaining)
-
-        budget_exceeded = new_remaining == 0
-        if budget_exceeded:
-            self._repo.update_status(mandate_id, MandateStatus.BUDGET_EXCEEDED.value)
-
-        audit = self._audit(OperationType.BUDGET_CONSUME, "pep_system", mandate_id)
+        audit = self._audit(OperationType.BUDGET_CONSUME, performed_by, mandate_id)
 
         return {
             "mandate_id": mandate_id,
             "enforcement_request_id": enforcement_request_id,
             "accepted": True,
-            "remaining_cents": new_remaining,
-            "budget_exceeded": budget_exceeded,
+            "remaining_cents": result["remaining_cents"],
+            "budget_exceeded": result["budget_exceeded"],
             "audit": audit,
         }
 
@@ -497,14 +534,72 @@ class MandateManagementService:
             "allowed_regions": scope.get("allowed_regions", []),
         }
 
-    def delete_draft(self, mandate_id: str) -> dict[str, Any]:
+    def delete_draft(self, mandate_id: str, deleted_by: str = "system") -> dict[str, Any]:
         mandate = self._repo.get(mandate_id)
         if not mandate:
             raise ManagementError(ManagementErrorCode.MANDATE_NOT_FOUND, f"Mandate {mandate_id} not found")
         if mandate["status"] != MandateStatus.DRAFT.value:
             raise ManagementError(ManagementErrorCode.MANDATE_NOT_DRAFT, "Only DRAFT mandates can be deleted")
         self._repo.update_status(mandate_id, MandateStatus.DELETED.value)
-        return {"mandate_id": mandate_id, "deleted": True}
+        audit = self._audit(OperationType.DELETE, deleted_by, mandate_id)
+        return {"mandate_id": mandate_id, "deleted": True, "audit": audit}
+
+    @staticmethod
+    def _delegation_request_matches(
+        stored: dict[str, Any] | None,
+        expected: dict[str, Any],
+    ) -> bool:
+        if not stored:
+            return False
+        return all(
+            stored.get(key) == expected.get(key)
+            for key in (
+                "parent_mandate_id",
+                "delegate_agent_id",
+                "scope_restriction",
+                "budget_cents",
+                "ttl_seconds",
+                "delegated_by",
+            )
+        )
+
+    @staticmethod
+    def _delegation_response(
+        child: dict[str, Any],
+        delegation_info: dict[str, Any],
+        parent_budget: dict[str, Any],
+        *,
+        replay: bool = False,
+    ) -> dict[str, Any]:
+        response = {
+            "mandate_id": child["mandate_id"],
+            "parent_mandate_id": delegation_info["parent_mandate_id"],
+            "status": child["status"],
+            "delegate_agent_id": delegation_info["delegate_agent_id"],
+            "scope_restriction": delegation_info["scope_restriction"],
+            "budget_cents": delegation_info["budget_cents"],
+            "ttl_seconds": delegation_info["ttl_seconds"],
+            "delegation_depth": delegation_info["depth"],
+            "parent_budget_after_deduction": {
+                "total_cents": parent_budget.get("total_cents", 0),
+                "remaining_cents": parent_budget.get("remaining_cents", 0),
+                "consumed_cents": parent_budget.get("consumed_cents", 0),
+                "reserved_for_delegations_cents": parent_budget.get(
+                    "reserved_for_delegations_cents", 0
+                ),
+            },
+        }
+        if replay:
+            response["idempotent_replay"] = True
+        return response
+
+    @staticmethod
+    def _delegation_outcome(status: str) -> str:
+        if status == MandateStatus.PENDING_APPROVAL.value:
+            return "APPROVAL_REQUIRED"
+        if status == MandateStatus.DELETED.value:
+            return "REJECTED"
+        return "CREATED"
 
     def create_delegation(
         self,
@@ -514,7 +609,49 @@ class MandateManagementService:
         budget_cents: int,
         ttl_seconds: int,
         delegated_by: str,
+        idempotency_key: str,
     ) -> dict[str, Any]:
+        if budget_cents <= 0 or ttl_seconds <= 0:
+            raise ManagementError(
+                ManagementErrorCode.SCHEMA_VALIDATION_FAILED,
+                "Delegation budget and TTL must be greater than zero",
+            )
+        if not idempotency_key or len(idempotency_key) > 128:
+            raise ManagementError(
+                ManagementErrorCode.SCHEMA_VALIDATION_FAILED,
+                "idempotency_key must contain 1 to 128 characters",
+            )
+
+        child_id = "mdt_" + hashlib.sha256(
+            f"{parent_mandate_id}\0{idempotency_key}".encode("utf-8")
+        ).hexdigest()[:32]
+        expected_info = {
+            "parent_mandate_id": parent_mandate_id,
+            "delegate_agent_id": delegate_agent_id,
+            "scope_restriction": scope_restriction,
+            "budget_cents": budget_cents,
+            "ttl_seconds": ttl_seconds,
+            "delegated_by": delegated_by,
+        }
+        existing_child = self._repo.get(child_id)
+        if existing_child:
+            existing_chain = self._repo.get_delegation_chain(child_id)
+            existing_info = existing_chain[-1] if existing_chain else None
+            if not self._delegation_request_matches(existing_info, expected_info):
+                raise ManagementError(
+                    ManagementErrorCode.IDEMPOTENCY_KEY_REUSED,
+                    "idempotency_key was already used for a different delegation",
+                )
+            parent = self._repo.get(parent_mandate_id)
+            response = self._delegation_response(
+                existing_child,
+                existing_info,
+                parent.get("budget_state", {}) if parent else {},
+                replay=True,
+            )
+            response["outcome"] = self._delegation_outcome(existing_child["status"])
+            return response
+
         parent = self._repo.get(parent_mandate_id)
         if not parent:
             raise ManagementError(ManagementErrorCode.MANDATE_NOT_FOUND, f"Parent {parent_mandate_id} not found")
@@ -539,14 +676,6 @@ class MandateManagementService:
                 f"Delegation depth {current_depth + 1} exceeds max {ceiling.max_delegation_depth}",
             )
 
-        parent_budget = parent.get("budget_state", {})
-        available = parent_budget.get("remaining_cents", 0) - parent_budget.get("reserved_for_delegations_cents", 0)
-        if budget_cents > available:
-            raise ManagementError(
-                ManagementErrorCode.DELEGATION_BUDGET_EXCEEDED,
-                f"Requested {budget_cents} cents exceeds available {available} cents",
-            )
-
         parent_ttl = parent.get("ttl_seconds", 0)
         if parent.get("expires_at"):
             exp = datetime.fromisoformat(parent["expires_at"]) if isinstance(parent["expires_at"], str) else parent["expires_at"]
@@ -562,7 +691,6 @@ class MandateManagementService:
                 f"Requested TTL {ttl_seconds}s exceeds parent remaining {remaining_parent_ttl}s",
             )
 
-        child_id = self._generate_id()
         now = self._now()
         expires_at = now + timedelta(seconds=ttl_seconds)
 
@@ -672,48 +800,61 @@ class MandateManagementService:
             "parent_mandate_id": parent_mandate_id,
         }
 
-        self._repo.create(child_mandate)
-        self._repo.store_delegation(parent_mandate_id, child_id, {
-            "delegate_agent_id": delegate_agent_id,
-            "scope_restriction": scope_restriction,
-            "budget_cents": budget_cents,
-            "ttl_seconds": ttl_seconds,
-            "delegated_by": delegated_by,
+        delegation_info = {
+            **expected_info,
             "delegated_at": now.isoformat(),
             "depth": current_depth + 1,
-        })
-
-        new_reserved = parent_budget.get("reserved_for_delegations_cents", 0) + budget_cents
-        parent_remaining = parent_budget.get("remaining_cents", 0)
-        self._repo.update_budget(
+        }
+        atomic_result = self._repo.create_delegation_atomic(
             parent_mandate_id,
-            parent_budget.get("total_cents", 0),
-            parent_remaining,
+            child_mandate,
+            delegation_info,
+            budget_cents,
         )
-        self._repo.update_reservation(parent_mandate_id, new_reserved)
+        if atomic_result["status"] == "not_found":
+            raise ManagementError(
+                ManagementErrorCode.MANDATE_NOT_FOUND,
+                f"Parent {parent_mandate_id} not found",
+            )
+        if atomic_result["status"] == "inactive":
+            raise ManagementError(
+                ManagementErrorCode.PARENT_MANDATE_NOT_ACTIVE,
+                "Parent must be ACTIVE",
+            )
+        if atomic_result["status"] == "insufficient_budget":
+            raise ManagementError(
+                ManagementErrorCode.DELEGATION_BUDGET_EXCEEDED,
+                (
+                    f"Requested {budget_cents} cents exceeds available "
+                    f"{atomic_result['available_cents']} cents"
+                ),
+            )
+        if atomic_result["status"] == "idempotency_conflict":
+            raise ManagementError(
+                ManagementErrorCode.IDEMPOTENCY_KEY_REUSED,
+                "idempotency_key was already used for a different delegation",
+            )
+        if atomic_result["status"] == "duplicate":
+            response = self._delegation_response(
+                atomic_result["mandate"],
+                atomic_result["delegation_info"],
+                atomic_result["parent_budget"],
+                replay=True,
+            )
+            response["outcome"] = self._delegation_outcome(response["status"])
+            return response
 
         audit = self._audit(
             OperationType.DELEGATE, delegated_by, child_id,
             parent_mandate_id=parent_mandate_id,
         )
 
-        result = {
-            "mandate_id": child_id,
-            "parent_mandate_id": parent_mandate_id,
-            "status": initial_status,
-            "delegate_agent_id": delegate_agent_id,
-            "scope_restriction": scope_restriction,
-            "budget_cents": budget_cents,
-            "ttl_seconds": ttl_seconds,
-            "delegation_depth": current_depth + 1,
-            "parent_budget_after_deduction": {
-                "total_cents": parent_budget.get("total_cents", 0),
-                "remaining_cents": parent_remaining,
-                "consumed_cents": parent_budget.get("consumed_cents", 0),
-                "reserved_for_delegations_cents": new_reserved,
-            },
-            "audit": audit,
-        }
+        result = self._delegation_response(
+            child_mandate,
+            delegation_info,
+            atomic_result["parent_budget"],
+        )
+        result["audit"] = audit
 
         if requires_approval:
             result["outcome"] = "APPROVAL_REQUIRED"
@@ -775,64 +916,56 @@ class MandateManagementService:
         if not mandate:
             raise ManagementError(ManagementErrorCode.MANDATE_NOT_FOUND, f"Mandate {mandate_id} not found")
 
-        if mandate["status"] != MandateStatus.PENDING_APPROVAL.value:
-            raise ManagementError(
-                ManagementErrorCode.DELEGATION_NOT_PENDING,
-                "Mandate is not in PENDING_APPROVAL state",
-            )
-
         parent_id = mandate.get("parent_mandate_id")
         parent = self._repo.get(parent_id) if parent_id else None
         approval_mode = "autonomous"
         if parent:
             approval_mode = parent.get("requirements", {}).get("approval_mode", "autonomous")
-
-        approvals = mandate.get("_approvals", [])
-        if approved_by in [a["approved_by"] for a in approvals]:
-            raise ManagementError(
-                ManagementErrorCode.DELEGATION_ALREADY_APPROVED,
-                f"Already approved by {approved_by}",
-            )
-
-        approvals.append({"approved_by": approved_by, "approved_at": self._now().isoformat()})
         required_approvers = 2 if approval_mode == "four-eyes" else 1
-
-        if len(approvals) >= required_approvers:
-            now = self._now()
-            ttl = mandate.get("ttl_seconds", 3600)
-            expires_at = now + timedelta(seconds=ttl)
-            self._repo.update_status(
-                mandate_id, MandateStatus.ACTIVE.value,
-                activated_at=now.isoformat(),
-                expires_at=expires_at.isoformat(),
-                _approvals=approvals,
+        now = self._now()
+        ttl = mandate.get("ttl_seconds", 3600)
+        expires_at = now + timedelta(seconds=ttl)
+        result = self._repo.approve_delegation_atomic(
+            mandate_id,
+            approved_by,
+            required_approvers,
+            now.isoformat(),
+            expires_at.isoformat(),
+        )
+        if result["status"] == "not_found":
+            raise ManagementError(ManagementErrorCode.MANDATE_NOT_FOUND, f"Mandate {mandate_id} not found")
+        if result["status"] == "not_pending":
+            raise ManagementError(
+                ManagementErrorCode.DELEGATION_NOT_PENDING,
+                "Mandate is not in PENDING_APPROVAL state",
             )
-
-            self._audit(OperationType.DELEGATION_APPROVE, approved_by, mandate_id)
-
+        approvals = result["approvals"]
+        if result["status"] == "duplicate":
+            current = result["mandate"]
             return {
                 "mandate_id": mandate_id,
-                "status": MandateStatus.ACTIVE.value,
-                "activated_at": now.isoformat(),
-                "expires_at": expires_at.isoformat(),
+                "status": current["status"],
+                "activated_at": current.get("activated_at"),
+                "expires_at": current.get("expires_at"),
                 "approvals": approvals,
-                "fully_approved": True,
+                "fully_approved": current["status"] == MandateStatus.ACTIVE.value,
+                "idempotent_replay": True,
             }
+
+        self._audit(OperationType.DELEGATION_APPROVE, approved_by, mandate_id)
+        fully_approved = result["status"] == "approved"
+        response = {
+            "mandate_id": mandate_id,
+            "status": result["mandate"]["status"],
+            "approvals": approvals,
+            "fully_approved": fully_approved,
+        }
+        if fully_approved:
+            response["activated_at"] = result["mandate"].get("activated_at")
+            response["expires_at"] = result["mandate"].get("expires_at")
         else:
-            self._repo.update_status(
-                mandate_id, MandateStatus.PENDING_APPROVAL.value,
-                _approvals=approvals,
-            )
-
-            self._audit(OperationType.DELEGATION_APPROVE, approved_by, mandate_id)
-
-            return {
-                "mandate_id": mandate_id,
-                "status": MandateStatus.PENDING_APPROVAL.value,
-                "approvals": approvals,
-                "fully_approved": False,
-                "remaining_approvers": required_approvers - len(approvals),
-            }
+            response["remaining_approvers"] = required_approvers - len(approvals)
+        return response
 
     def reject_delegation(
         self,
@@ -840,34 +973,23 @@ class MandateManagementService:
         rejected_by: str,
         reason: str = "",
     ) -> dict[str, Any]:
-        mandate = self._repo.get(mandate_id)
-        if not mandate:
+        result = self._repo.reject_delegation_atomic(mandate_id, rejected_by, reason)
+        if result["status"] == "not_found":
             raise ManagementError(ManagementErrorCode.MANDATE_NOT_FOUND, f"Mandate {mandate_id} not found")
-
-        if mandate["status"] != MandateStatus.PENDING_APPROVAL.value:
+        if result["status"] == "not_pending":
             raise ManagementError(
                 ManagementErrorCode.DELEGATION_NOT_PENDING,
                 "Mandate is not in PENDING_APPROVAL state",
             )
-
-        self._repo.update_status(mandate_id, MandateStatus.DELETED.value)
-
-        parent_id = mandate.get("parent_mandate_id")
-        if parent_id:
-            parent = self._repo.get(parent_id)
-            if parent:
-                budget = parent.get("budget_state", {})
-                child_budget = mandate.get("budget_state", {}).get("total_cents", 0)
-                new_reserved = max(0, budget.get("reserved_for_delegations_cents", 0) - child_budget)
-                self._repo.update_reservation(parent_id, new_reserved)
-
-        self._audit(OperationType.DELEGATION_REJECT, rejected_by, mandate_id, reason=reason)
+        if result["status"] != "duplicate":
+            self._audit(OperationType.DELEGATION_REJECT, rejected_by, mandate_id, reason=reason)
 
         return {
             "mandate_id": mandate_id,
             "status": MandateStatus.DELETED.value,
             "rejected_by": rejected_by,
             "reason": reason,
+            "idempotent_replay": result["status"] == "duplicate",
         }
 
     def get_profiles(self) -> list[dict[str, Any]]:

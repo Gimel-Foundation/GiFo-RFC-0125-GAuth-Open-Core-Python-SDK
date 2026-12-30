@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import time
 import zlib
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 
@@ -15,6 +16,10 @@ class BitstringStatusList:
         size: int = 131072,
         cache_ttl_seconds: int = 300,
     ) -> None:
+        if size <= 0 or size % 8:
+            raise ValueError("Status-list size must be a positive multiple of 8")
+        if cache_ttl_seconds < 0:
+            raise ValueError("Cache TTL cannot be negative")
         self._size = size
         self._bitstring = bytearray(size // 8)
         self._cache_ttl = cache_ttl_seconds
@@ -53,11 +58,35 @@ class BitstringStatusList:
         return base64.urlsafe_b64encode(compressed).decode()
 
     @classmethod
-    def decode(cls, encoded: str, size: int = 131072) -> "BitstringStatusList":
-        compressed = base64.urlsafe_b64decode(encoded)
-        raw = zlib.decompress(compressed)
-        sl = cls(size=size)
-        sl._bitstring = bytearray(raw[:size // 8])
+    def decode(
+        cls,
+        encoded: str,
+        size: int | None = None,
+        max_decoded_bytes: int = 2 * 1024 * 1024,
+    ) -> "BitstringStatusList":
+        if not isinstance(encoded, str) or not encoded:
+            raise ValueError("Encoded status list must be a non-empty string")
+        if max_decoded_bytes <= 0:
+            raise ValueError("Maximum decoded size must be positive")
+        try:
+            padded = encoded + "=" * (-len(encoded) % 4)
+            compressed = base64.b64decode(padded, altchars=b"-_", validate=True)
+            inflater = zlib.decompressobj()
+            raw = inflater.decompress(compressed, max_decoded_bytes + 1)
+            if len(raw) > max_decoded_bytes or inflater.unconsumed_tail:
+                raise ValueError("Decoded status list exceeds the configured size limit")
+            raw += inflater.flush(max_decoded_bytes + 1 - len(raw))
+        except (ValueError, zlib.error) as exc:
+            raise ValueError("Encoded status list is malformed") from exc
+        if len(raw) > max_decoded_bytes or not inflater.eof or inflater.unused_data:
+            raise ValueError("Encoded status list is malformed or too large")
+        if size is not None and (size <= 0 or size % 8 or len(raw) != size // 8):
+            raise ValueError("Decoded status-list length does not match the declared size")
+        effective_size = size if size is not None else len(raw) * 8
+        if effective_size <= 0:
+            raise ValueError("Decoded status list is empty")
+        sl = cls(size=effective_size)
+        sl._bitstring = bytearray(raw)
         return sl
 
     def to_status_list_credential(
@@ -79,6 +108,31 @@ class BitstringStatusList:
                 "encodedList": self.encode(),
             },
         }
+
+    def create_signed_status_list_credential(
+        self,
+        credential_id: str,
+        issuer_did: str,
+        signing_key: Any,
+        verification_method: str,
+        valid_for_seconds: int = 300,
+    ) -> dict[str, Any]:
+        if valid_for_seconds <= 0:
+            raise ValueError("Status-list validity must be positive")
+        if not verification_method or verification_method.split("#", 1)[0] != issuer_did:
+            raise ValueError("Verification method must belong to the status-list issuer")
+        now = datetime.now(timezone.utc)
+        credential = self.to_status_list_credential(credential_id, issuer_did)
+        credential["validFrom"] = now.isoformat()
+        credential["validUntil"] = (now + timedelta(seconds=valid_for_seconds)).isoformat()
+        from gauth_core.vc.serializer import create_data_integrity_proof
+
+        credential["proof"] = create_data_integrity_proof(
+            credential,
+            verification_method=verification_method,
+            signing_key=signing_key,
+        )
+        return credential
 
     def check_revocation(
         self,

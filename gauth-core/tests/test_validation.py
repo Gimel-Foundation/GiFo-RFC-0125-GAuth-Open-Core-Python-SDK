@@ -164,3 +164,14 @@ class TestFullPipeline:
         data["requirements"]["approval_mode"] = "autonomous"
         result = validate_mandate(data)
         assert result.accepted is False
+
+    def test_schema_errors_stop_later_validation_stages(self):
+        data = _valid_mandate_data()
+        data["scope"] = None
+
+        result = validate_mandate(data)
+
+        assert result.accepted is False
+        assert result.schema_errors
+        assert result.ceiling_violations == []
+        assert result.consistency_errors == []

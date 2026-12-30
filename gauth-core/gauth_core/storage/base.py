@@ -8,6 +8,16 @@ from typing import Any
 
 class MandateRepository(ABC):
 
+    @property
+    def durable(self) -> bool:
+        """Whether records survive process restarts and are shared by workers."""
+        return False
+
+    @property
+    def production_ready(self) -> bool:
+        """Whether the backend is suitable for the SDK's production locking model."""
+        return False
+
     @abstractmethod
     def create(self, mandate: dict[str, Any]) -> dict[str, Any]:
         ...
@@ -35,6 +45,49 @@ class MandateRepository(ABC):
     @abstractmethod
     def update_budget(self, mandate_id: str, new_total_cents: int, new_remaining_cents: int) -> dict[str, Any] | None:
         ...
+
+    def increase_budget_atomic(
+        self,
+        mandate_id: str,
+        additional_cents: int,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        raise NotImplementedError("Repository must implement atomic budget increases")
+
+    def consume_budget_atomic(
+        self,
+        mandate_id: str,
+        enforcement_request_id: str,
+        consumed_cents: int,
+    ) -> dict[str, Any]:
+        raise NotImplementedError("Repository must implement atomic, idempotent budget consumption")
+
+    def create_delegation_atomic(
+        self,
+        parent_id: str,
+        child_mandate: dict[str, Any],
+        delegation_info: dict[str, Any],
+        budget_cents: int,
+    ) -> dict[str, Any]:
+        raise NotImplementedError("Repository must implement atomic delegation creation")
+
+    def approve_delegation_atomic(
+        self,
+        mandate_id: str,
+        approved_by: str,
+        required_approvers: int,
+        approved_at: str,
+        expires_at: str,
+    ) -> dict[str, Any]:
+        raise NotImplementedError("Repository must implement atomic delegation approval")
+
+    def reject_delegation_atomic(
+        self,
+        mandate_id: str,
+        rejected_by: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        raise NotImplementedError("Repository must implement atomic delegation rejection")
 
     @abstractmethod
     def update_ttl(self, mandate_id: str, new_ttl_seconds: int, new_expires_at: str) -> dict[str, Any] | None:

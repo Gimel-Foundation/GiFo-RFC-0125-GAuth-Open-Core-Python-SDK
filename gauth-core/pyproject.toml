@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gauth-core"
-version = "0.92.0"
+dynamic = ["version"]
 description = "GAuth Open Core SDK — Power of Attorney compliance monitoring for AI agents"
 readme = "README.md"
 license = "MPL-2.0"
@@ -33,15 +33,27 @@ dependencies = [
 http = [
     "fastapi>=0.100.0",
     "uvicorn[standard]>=0.20.0",
+    "cryptography>=41.0",
+]
+vc = [
+    "cryptography>=41.0",
+    "joserfc>=1.7.0,<2.0",
+]
+manifest = [
+    "PyNaCl>=1.5.0",
 ]
 sql = [
     "sqlalchemy>=2.0,<3.0",
     "psycopg2-binary>=2.9",
 ]
 dev = [
+    "fastapi>=0.100.0",
     "pytest>=7.0",
     "pytest-asyncio>=0.21",
     "httpx>=0.24",
+    "cryptography>=41.0",
+    "joserfc>=1.7.0,<2.0",
+    "PyNaCl>=1.5.0",
 ]
 
 [project.urls]
@@ -52,6 +64,9 @@ Issues = "https://github.com/gimelfoundation/gauth-core-python/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["gauth_core"]
+
+[tool.hatch.version]
+path = "gauth_core/__init__.py"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
